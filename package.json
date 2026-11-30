@@ -1,6 +1,6 @@
 {
   "name": "dsh-dev-runner",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "One-click start for a whole dev stack: discover projects and their run commands, orchestrate a backend plus any number of frontends, and follow every log from the right sidebar.",
   "keywords": [
     "dsh-plugin",
