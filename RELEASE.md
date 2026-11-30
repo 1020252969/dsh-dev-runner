@@ -61,6 +61,27 @@ dsh plugin --profile <name> add 'file:/path/to/dsh-dev-runner'
 A **host restart** is required after replacing an installed bundle: the loader
 keeps the previous JS generation until it recomposes.
 
+0.4.0 install (done, this machine, `desktop` profile):
+
+```bash
+npm pack                                                     # dsh-dev-runner-0.4.0.tgz, 116639 bytes
+dsh plugin --profile desktop remove dsh-dev-runner           # 0.3.2 dropped
+dsh plugin --profile desktop add 'file:D:\...\dsh-dev-runner-0.4.0.tgz'
+```
+
+The bundle landed as `node_modules\dsh-dev-runner` with `version: 0.4.0`, its
+`lib/index.js` carrying `startedBeyondScope` and `lib/client.js` carrying
+`pillView`, and its peer `@deepseek-ai/schemastery` resolving from the profile.
+`pnpm peers check` still reports missing peers — every one of them belongs to
+*other* plugins wanting `@deepseek-ai/cordis`, which the host provides; nothing
+about `dsh-dev-runner`. The lockfile pins the tarball by path, so keep
+`dsh-dev-runner-0.4.0.tgz` next to the checkout (gitignored) until the profile
+points elsewhere. The host that was running when this landed still had 0.3.2
+loaded — the restart below is what makes 0.4.0 live:
+
+- [ ] after restarting, the four client seats still register and `/dev-runner/api/status` still answers
+- [ ] `POST /start-all {"ids":[...]}` narrows and reports `startedBeyondScope` (0.3.2 ignored `ids` entirely)
+
    2. GitHub
 
 The listing only accepts `github.com` repositories: its CI reads the repository's
