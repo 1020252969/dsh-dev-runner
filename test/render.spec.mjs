@@ -730,6 +730,113 @@ await check('searching matches name, id, command and cwd, escapes stripped', asy
   assert.deepEqual(listedRows(byCwd), ['小程序'], 'cwd matches too');
 });
 
+await check('the bulk buttons rename themselves to the workspace, not 全部', async () => {
+  installFetch();
+  // A resolvable workspace means the button can no longer claim to touch everything.
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const labels = buttons(tree).map(textOf);
+  assert.ok(labels.includes('action.startWorkspace'), `start says 本工作区: ${labels.join('|')}`);
+  assert.ok(labels.includes('action.stopWorkspace'), 'stop says 本工作区');
+  assert.equal(labels.includes('action.startAll'), false, 'it is no longer labelled 全部');
+});
+
+await check('a scoped start posts the visible ids and names what it widened to', async () => {
+  const calls = installFetch({
+    '/start-all': { ok: true, results: [], projects: SNAPSHOT, failed: [], blocked: [], cancelled: false, scope: ['backend', 'frontend'], startedBeyondScope: ['shared'] },
+  });
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const start = buttons(tree).find((node) => textOf(node) === 'action.startWorkspace');
+  start.props.onClick();
+  await drain();
+  await drain();
+  const posted = calls.find((call) => call.url.endsWith('/start-all'));
+  assert.equal(posted.method, 'POST', 'the start button posts');
+  assert.deepEqual(JSON.parse(posted.body).ids, ['backend', 'frontend'], 'it sends exactly the visible rows');
+  const done = await settle(components.body, seatProps({ scope }));
+  // The host pulled in a dependency that was not in the view; the panel has to
+  // admit it rather than leave the workspace looking like it grew by itself.
+  assert.ok(textOf(done).includes('notice.startedBeyond(count=1,names=shared)'), `widening is reported: ${textOf(done).slice(-200)}`);
+});
+
+await check('a scoped stop reports services left running against a dead dependency', async () => {
+  const calls = installFetch({
+    '/stop-all': { ok: true, projects: SNAPSHOT, dependentsAtRisk: [{ id: 'web2', name: '另一前端' }] },
+  });
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const stop = buttons(tree).find((node) => textOf(node) === 'action.stopWorkspace');
+  stop.props.onClick();
+  await drain();
+  await drain();
+  const posted = calls.find((call) => call.url.endsWith('/stop-all'));
+  assert.deepEqual(JSON.parse(posted.body).ids, ['backend', 'frontend'], 'stop also stays inside the view');
+  const done = await settle(components.body, seatProps({ scope }));
+  // Stopping never crosses the view, so a dependent elsewhere is now broken; saying
+  // it now beats the user learning it from a connection error three minutes later.
+  assert.ok(textOf(done).includes('notice.dependentsAtRisk(count=1,names=另一前端)'), 'the at-risk dependent is named');
+});
+
+await check('an empty view disables the bulk buttons instead of firing a no-op', async () => {
+  installFetch();
+  // A workspace with no configured services at all: the buttons have nothing to act on.
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\empty', title: 'empty' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  // Switch the scope to the workspace nobody has configured.
+  const select = findAll(tree, (node) => node.type === 'select')[0];
+  select.props.onChange({ target: { value: 'D:\\empty' } });
+  await drain();
+  const emptied = await settle(components.body, seatProps({ scope }));
+  const start = buttons(emptied).find((node) => textOf(node) === 'action.startWorkspace');
+  assert.ok(start !== undefined, 'the button is still drawn');
+  assert.ok(start.props.style.opacity > 0 && start.props.style.opacity <= 0.5, `and visibly disabled: ${start.props.style.opacity}`);
+});
+
+await check('a row whose dependency lives outside the view carries a ↗ badge', async () => {
+  // The workspace holds only the frontend; its backend sits in another folder.
+  installFetch({
+    '/status': {
+      ok: true, version: 2, source: 'store', storeFile: TABLE.storeFile, problems: [],
+      projects: [
+        { ...FRONTEND, state: 'stopped', detail: '', startedAtMs: 1, endedAtMs: 2, exitCode: null, restarts: 0, steps: [], lastSeq: 0, firstRetainedSeq: 0 },
+        // The frontend depends on `backend` (from FRONTEND.dependsOn); giving the
+        // out-of-view row that same id is what makes the edge cross the view.
+        { ...BACKEND, id: 'backend', name: '共享后端', cwd: 'D:\\common\\backend', state: 'stopped', detail: '', startedAtMs: 1, endedAtMs: 2, exitCode: null, restarts: 0, steps: [], lastSeq: 0, firstRetainedSeq: 0 },
+      ],
+    },
+  });
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-uniapp' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  assert.deepEqual(listedRows(tree), ['前端'], 'only the frontend is in view');
+  const badge = findAll(tree, (node) => textOf(node).startsWith('↗'))[0];
+  assert.ok(badge !== undefined, 'the row shows a cross-view dependency badge');
+  assert.ok(String(badge.props.title).includes('notice.crossDep'), 'and its tooltip names the dependency');
+  // Clicking it selects the dependency so its log — not the frontend's — shows why it is blocked.
+  badge.props.onClick({ stopPropagation: () => {} });
+  await drain();
+  const jumped = await settle(components.body, seatProps({ scope }));
+  assert.ok(textOf(jumped).includes('共享后端'), 'the detail pane switched to the dependency service');
+});
+
 await check('the detail pane offers start/stop, restart, edit and delete', async () => {
   installFetch();
   const tree = await settle(components.body, seatProps());

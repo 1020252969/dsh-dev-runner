@@ -203,7 +203,7 @@ test('both locale dictionaries define the same keys', () => {
 const {
   ansiSpans, stripAnsi, projectToDraft, draftToProject, draftProblems, discoveryPlan, optionKey,
   normalizePath, projectWorkspace, resolveWorkspace, applyFilters,
-  applyRefine, sortByDependency, groupByRole,
+  applyRefine, sortByDependency, groupByRole, scopedAction,
   readScopePreference, writeScopePreference, SCOPE_STORAGE_KEY,
 } = plugin.testing;
 const t = (key, params) => {
@@ -635,6 +635,36 @@ test('a filtered list comes back grouped by role, headers only when there is mor
   assert.equal(single.length, 1, 'one group only');
   assert.equal(single[0].header, false, 'and the caller is told not to draw a header for it');
   assert.deepEqual(groupByRole([]), [], 'nothing visible means nothing grouped');
+});
+
+test('the bulk buttons act on the view, and say so, except under 全部', () => {
+  const rows = [
+    { id: 'api', name: '后端' },
+    { id: 'web', name: '前端' },
+  ];
+  const view = (mode, visible) => ({ effective: { mode }, visible });
+
+  // 全部: today's whole-table request — no ids, so the host takes every row.
+  const all = scopedAction(view('all', rows), t, true);
+  assert.equal(all.label, 'action.startAll', 'the label is unchanged under 全部');
+  assert.equal(all.ids, null, 'no id list means the whole table');
+  assert.equal(all.empty, false, 'a non-empty view is actionable');
+
+  // A workspace scope renames the button: it no longer means "everything".
+  const ws = scopedAction(view('workspace', rows), t, false);
+  assert.equal(ws.label, 'action.stopWorkspace', 'stop says 本工作区');
+  assert.deepEqual(ws.ids, ['api', 'web'], 'the request names exactly the visible rows');
+  assert.equal(ws.scopeNote, 'notice.scopedCount(count=2)', 'and the tooltip counts them');
+
+  // The auto mode resolves to a concrete path upstream, so it behaves like
+  // workspace here; the two share a label because both act on one workspace.
+  assert.equal(scopedAction(view('auto', rows), t, true).label, 'action.startWorkspace');
+  // 其它 is a scope too, not the whole table — its button must not imply otherwise.
+  assert.deepEqual(scopedAction(view('other', rows), t, true).ids, ['api', 'web'], '其它 acts on its rows only');
+
+  // An empty view is a reason, not a request: no-op POSTs confuse more than they help.
+  const empty = scopedAction(view('workspace', []), t, true);
+  assert.equal(empty.empty, true, 'the button knows it has nothing to act on');
 });
 
 if (failures > 0) {
