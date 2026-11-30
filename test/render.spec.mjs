@@ -403,7 +403,89 @@ async function check(label, body) {
   }
 }
 
+/**
+ * A stand-in for the host's workspace/session stores.
+ *
+ * The panel reads them through a reader the plugin builds from `ctx.get`, so a
+ * check can hand it fixed rows and, more importantly, push a change the way the
+ * host does when the user switches workspace — which is the whole point of the
+ * feature and cannot be observed through a fetch stub.
+ */
+function makeScopeReader(initial = {}) {
+  const state = {
+    available: true,
+    pending: false,
+    workspaces: [],
+    session: undefined,
+    ...initial,
+  };
+  const listeners = [];
+  return {
+    state,
+    listeners,
+    read() {
+      return {
+        available: state.available,
+        pending: state.pending,
+        workspaces: state.workspaces,
+        session: state.session,
+      };
+    },
+    subscribe(listener) {
+      listeners.push(listener);
+      return () => {
+        const index = listeners.indexOf(listener);
+        if (index >= 0) listeners.splice(index, 1);
+      };
+    },
+    /** Replace what the stores report and notify, like the host does. */
+    push(next) {
+      Object.assign(state, next);
+      for (const listener of [...listeners]) listener();
+    },
+  };
+}
+
 // ------------------------------------------------------------------ checks ---
+
+await check('the panel scopes the list to the current workspace and follows a switch', async () => {
+  installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [
+        ...SNAPSHOT,
+        {
+          ...BACKEND,
+          id: 'ledger', name: '另一个项目', cwd: 'D:\\other\\ledger', state: 'running', steps: [],
+        },
+      ],
+    },
+  });
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\other', title: 'other' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const text = textOf(tree);
+  assert.ok(text.includes('后端'), 'the current workspace’s projects are shown');
+  assert.equal(text.includes('另一个项目'), false, 'a foreign workspace’s running project must not be listed');
+  assert.ok(text.includes('garden'), `the selector names the workspace: ${text.slice(0, 300)}`);
+
+  // Switching the workspace is pushed by the host, not polled: the panel has to
+  // redraw on the notification, otherwise the user keeps seeing the old project.
+  scope.push({ session: { id: 'session-1', cwd: 'D:\\other\\ledger' } });
+  const switched = await settle(components.body, seatProps({ scope }));
+  const switchedText = textOf(switched);
+  assert.ok(switchedText.includes('另一个项目'), 'the new workspace’s projects appear');
+  assert.equal(switchedText.includes('后端'), false, 'the previous workspace’s projects leave');
+});
 
 await check('the panel renders both projects, their states and their chips', async () => {
   installFetch();
@@ -423,6 +505,96 @@ await check('the panel renders both projects, their states and their chips', asy
   assert.ok(selectedText.includes('meta.dependsOn(names=backend)'), `the dependency chip is rendered: ${selectedText.slice(0, 260)}`);
   assert.ok(selectedText.includes('meta.restarts(count=2)'), 'the restart count of the failed project is shown');
   assert.ok(selectedText.includes('source.store(file='), 'the table source is named');
+});
+
+await check('a host that reports no workspaces degrades to the whole table and says so', async () => {
+  installFetch();
+  const scope = makeScopeReader({ available: false, workspaces: [], session: undefined });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const text = textOf(tree);
+  // The panel must still work: both configured projects are visible, because
+  // "cannot scope" is not "nothing matches".
+  assert.ok(text.includes('后端') && text.includes('前端'), `the whole table is shown: ${text.slice(0, 200)}`);
+  assert.ok(text.includes('scope.noStore'), 'and the bar names the reason instead of pretending to filter');
+});
+
+await check('a session with no workspace resolves to all and names itself', async () => {
+  installFetch();
+  // Stores are served, but this session belongs to neither list — a session the
+  // host has not attached to a workspace yet.
+  const scope = makeScopeReader({ workspaces: [{ path: 'D:\\garden', title: 'garden' }], session: { id: 'session-1' } });
+  const tree = await settle(components.body, seatProps({ scope, sessionId: 'session-unknown' }));
+  const text = textOf(tree);
+  assert.ok(text.includes('后端'), 'the fallback is the whole table');
+  assert.ok(text.includes('scope.noSession'), `the bar explains it: ${text.slice(0, 260)}`);
+});
+
+await check('a workspace with no projects names the folder and offers the two exits', async () => {
+  installFetch();
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\ledger', title: 'ledger' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\ledger' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const text = textOf(tree);
+  assert.equal(text.includes('后端'), false, 'the other workspace’s projects are not shown');
+  assert.ok(text.includes('scope.emptyWorkspace'), `the empty state names the scope: ${text.slice(0, 300)}`);
+  assert.ok(text.includes('D:\\ledger'), 'and repeats the path, so a wrong scope is obvious');
+  const labels = buttons(tree).map(textOf);
+  assert.ok(labels.includes('scope.showAll'), 'one exit widens the view');
+  assert.ok(labels.includes('scope.scanHere'), 'the other starts a scan rooted here');
+});
+
+await check('a first frame that has not arrived yet waits instead of guessing', async () => {
+  installFetch();
+  // The host answers with `phase: 'pending'` before its store snapshot is loaded.
+  // Treating that as "no workspace" would flash the whole table and label it as
+  // resolved; the panel has to say it is still waiting.
+  const scope = makeScopeReader({ pending: true, workspaces: [], session: undefined });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const text = textOf(tree);
+  assert.ok(text.includes('后端'), 'the table is still usable while the stores load');
+  assert.ok(text.includes('scope.pending'), `the bar says it is waiting, not that it filtered: ${text.slice(0, 260)}`);
+
+  // Once the real frame lands, the notice goes away and the scope takes effect.
+  scope.push({ pending: false, workspaces: [{ path: 'D:\\garden', title: 'garden' }], session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' } });
+  const settled = await settle(components.body, seatProps({ scope }));
+  const settledText = textOf(settled);
+  assert.equal(settledText.includes('scope.pending'), false, 'a loaded store stops claiming to wait');
+});
+
+await check('changing the scope never touches a running service', async () => {
+  const calls = installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [
+        ...SNAPSHOT,
+        { ...BACKEND, id: 'ledger', name: '另一个项目', cwd: 'D:\\other\\ledger', state: 'running', steps: [] },
+      ],
+    },
+  });
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\other', title: 'other' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  await settle(components.body, seatProps({ scope }));
+  scope.push({ session: { id: 'session-1', cwd: 'D:\\other\\ledger' } });
+  await settle(components.body, seatProps({ scope }));
+
+  // Switching what is *displayed* is a read-only act. A service keeps running in
+  // the workspace the user just left; nothing here may write.
+  const writes = calls.filter((call) => call.method !== 'GET');
+  assert.deepEqual(writes.map((call) => call.url), [], `scope changes are read-only, saw ${writes.length} writes`);
 });
 
 await check('the detail pane offers start/stop, restart, edit and delete', async () => {
@@ -838,7 +1010,11 @@ await check('an untouched panel slows its polling instead of retrying every seco
   // the decision that uses them. The cadence itself is observable in the browser
   // (leave the panel alone, `/dev-runner/api/status` drops to one call per quiet
   // window); re-deriving the scheduler here would only re-test the stub.
-  const text = readFileSync('C:\\Users\\1\\.dsh\\plugins\\dsh-dev-runner\\lib\\client.js', 'utf8');
+  //
+  // Read from this checkout: an installed copy under a hard-coded home directory
+  // makes the check depend on whose machine ran `npm install`, which is how it
+  // came to pass for one author and fail for everyone else.
+  const text = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
   const value = (name) => Number((text.match(new RegExp(`const ${name} = ([0-9_]+);`, 'u')) ?? [])[1]?.replaceAll('_', ''));
   const fast = value('POLL_MS');
   const slow = value('POLL_QUIET_MS');

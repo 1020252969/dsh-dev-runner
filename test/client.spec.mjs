@@ -200,7 +200,11 @@ test('both locale dictionaries define the same keys', () => {
   assert.deepEqual(missingInZh, [], `Chinese is missing: ${missingInZh.join(', ')}`);
 });
 
-const { ansiSpans, stripAnsi, projectToDraft, draftToProject, draftProblems, discoveryPlan, optionKey } = plugin.testing;
+const {
+  ansiSpans, stripAnsi, projectToDraft, draftToProject, draftProblems, discoveryPlan, optionKey,
+  normalizePath, projectWorkspace, resolveWorkspace, applyFilters,
+  readScopePreference, writeScopePreference, SCOPE_STORAGE_KEY,
+} = plugin.testing;
 const t = (key, params) => {
   if (params === undefined) return key;
   return `${key}(${Object.entries(params).map(([name, value]) => `${name}=${value}`).join(',')})`;
@@ -406,6 +410,148 @@ test('an unpicked candidate produces nothing, and a dependency may be unpicked',
   assert.deepEqual(orphan.map((project) => project.id), ['garden-uniapp']);
   assert.deepEqual(orphan[0].dependsOn, ['garden-api'],
     'the declared dependency survives even though that candidate was not picked');
+});
+
+test('a project belongs to the deepest workspace that contains it', () => {
+  const shallow = { path: 'D:\\workspace', title: 'workspace' };
+  const deep = { path: 'D:/workspace/garden', title: 'garden' };
+  const workspaces = [shallow, deep];
+  // Deepest wins: D:\workspace is where repositories are parked, D:\workspace\garden
+  // is the one being worked on, and its services must not leak into the parent.
+  assert.equal(projectWorkspace({ cwd: 'D:\\workspace\\garden\\api' }, workspaces), deep);
+  assert.equal(projectWorkspace({ cwd: 'D:\\workspace\\other' }, workspaces), shallow);
+  assert.equal(projectWorkspace({ cwd: 'D:\\workspace\\garden' }, workspaces), deep,
+    'the workspace folder itself counts as inside it');
+  // Ancestor means whole segments: a naive prefix compare would call this a match.
+  assert.equal(projectWorkspace({ cwd: 'D:\\work\\garden' }, workspaces), undefined,
+    'D:\\work is not an ancestor of D:\\workspace');
+  assert.equal(projectWorkspace({ cwd: 'd:\\WORKSPACE\\Garden\\Api' }, workspaces), deep,
+    'a Windows path matches case-insensitively and through either separator');
+  assert.equal(projectWorkspace({ cwd: '/SRV/api' }, [{ path: '/srv' }]), undefined,
+    'a POSIX path stays case-sensitive');
+  const posixRoot = { path: '/srv/' };
+  assert.equal(projectWorkspace({ cwd: '/srv/api' }, [posixRoot]), posixRoot,
+    'a trailing separator on the workspace root does not hide it');
+  assert.equal(projectWorkspace({ cwd: '' }, workspaces), undefined);
+  assert.equal(projectWorkspace(undefined, workspaces), undefined);
+});
+
+test('a path is normalised for comparison without losing its identity', () => {
+  assert.equal(normalizePath('D:\\workspace\\garden'), 'd:/workspace/garden');
+  assert.equal(normalizePath('D:/workspace/garden/'), 'd:/workspace/garden');
+  assert.equal(normalizePath('D:\\\\workspace///garden'), 'd:/workspace/garden');
+  assert.equal(normalizePath('D:\\'), 'd:/', 'a drive root keeps its separator');
+  assert.equal(normalizePath('/'), '/', 'a POSIX root keeps its separator');
+  assert.equal(normalizePath('/srv/Api'), '/srv/Api', 'no drive letter means no case folding');
+  assert.equal(normalizePath(''), '');
+});
+
+test('the current workspace comes from the session, then from the workspace list', () => {
+  const garden = { path: 'D:\\workspace\\garden', title: 'garden', sessionIds: ['session-1'] };
+  const other = { path: 'D:\\workspace\\other', title: 'other', sessionIds: ['session-2'] };
+  const workspaces = [garden, other];
+
+  // The session's own folder is the most precise answer, and it is what a session
+  // opened on a subdirectory needs — the workspace row alone would be the parent.
+  const bySession = resolveWorkspace({ cwd: 'D:\\workspace\\garden\\api' }, workspaces, 'session-1');
+  assert.equal(bySession.path, 'D:\\workspace\\garden\\api');
+  assert.equal(bySession.found, true);
+
+  // A folder no workspace was registered over is still a scope: the title falls
+  // back to the folder name rather than becoming empty.
+  const loose = resolveWorkspace({ cwd: 'C:\\scratch\\tmp' }, workspaces, 'session-1');
+  assert.equal(loose.path, 'C:\\scratch\\tmp');
+  assert.equal(loose.title, 'tmp');
+
+  // No cwd on the session: the workspace that lists this session owns it.
+  const byMembership = resolveWorkspace({ id: 'session-2' }, workspaces, 'session-2');
+  assert.equal(byMembership.path, 'D:\\workspace\\other');
+  assert.equal(byMembership.title, 'other');
+
+  // The panel can be mounted with no session at all (the guide page), and the host
+  // may not serve either store. Both mean "no scope", which the caller turns into
+  // the explicit 全部 fallback — never into a silently empty list.
+  const missing = resolveWorkspace(undefined, workspaces, 'session-9');
+  assert.equal(missing.found, false);
+  assert.equal(resolveWorkspace({ id: 'session-9' }, workspaces, 'session-9').found, false);
+  assert.equal(resolveWorkspace({ id: 'session-1' }, [], 'session-1').found, false);
+  assert.equal(resolveWorkspace(undefined, undefined, '').found, false);
+  // A session that carries no folder is not "no scope" — the workspace that lists
+  // it still answers, so an empty cwd falls through to membership.
+  assert.equal(resolveWorkspace({ id: 'session-1', cwd: '' }, workspaces, 'session-1').path,
+    'D:\\workspace\\garden');
+  assert.equal(resolveWorkspace({ id: 'session-9', cwd: '' }, workspaces, 'session-9').found, false);
+});
+
+test('the workspace scope decides which projects the view shows', () => {
+  const workspaces = [
+    { path: 'D:\\workspace', title: 'workspace' },
+    { path: 'D:\\workspace\\garden', title: 'garden' },
+  ];
+  const projects = [
+    { id: 'api', name: 'api', cwd: 'D:\\workspace\\garden\\api' },
+    { id: 'web', name: 'web', cwd: 'D:\\workspace\\garden\\web' },
+    { id: 'other', name: 'other', cwd: 'D:\\workspace\\other' },
+    { id: 'stray', name: 'stray', cwd: 'C:\\scratch' },
+  ];
+  const ids = (filter) => applyFilters(projects, filter, workspaces).visible.map((project) => project.id);
+
+  assert.deepEqual(ids({ mode: 'all' }), ['api', 'web', 'other', 'stray'],
+    'the all scope is today’s behaviour: the whole table');
+  assert.deepEqual(ids({ mode: 'workspace', path: 'D:\\workspace\\garden' }), ['api', 'web']);
+  assert.deepEqual(ids({ mode: 'workspace', path: 'D:\\workspace' }), ['other'],
+    'the shallower root keeps only what the deeper one does not claim');
+  // An unresolvable session cannot scope anything, so auto falls back to the whole
+  // table instead of showing nothing and looking broken.
+  assert.deepEqual(ids({ mode: 'auto', path: '' }), ['api', 'web', 'other', 'stray']);
+  assert.deepEqual(ids({ mode: 'other' }), ['stray']);
+  assert.deepEqual(ids({ mode: 'workspace', path: 'D:\\workspace\\empty' }), []);
+  // A workspace given with different separators or case still matches its projects.
+  assert.deepEqual(ids({ mode: 'workspace', path: 'd:/workspace/garden/' }), ['api', 'web']);
+
+  const view = applyFilters(projects, { mode: 'auto', path: 'D:\\workspace\\garden' }, workspaces);
+  assert.equal(view.hidden, 2, 'how many the scope removed, for the “另有 N 个” notice');
+  assert.equal(view.outside, 1, 'projects belonging to no workspace at all');
+  assert.deepEqual(view.workspaceCounts, [
+    { key: 'd:/workspace/garden', title: 'garden', count: 2 },
+    { key: 'd:/workspace', title: 'workspace', count: 1 },
+    // The unowned bucket is selectable on its own and carries no title: the
+    // component renders its own label for it.
+    { key: 'other', title: '', count: 1 },
+  ], 'deepest root first, so a workspace and its parent do not read as one row');
+  assert.deepEqual(applyFilters([], { mode: 'all' }, []).visible, []);
+  assert.deepEqual(applyFilters(projects, { mode: 'nonsense' }, workspaces).visible.map((p) => p.id),
+    ['api', 'web', 'other', 'stray'], 'an unknown mode must not hide anything');
+});
+
+test('the scope choice survives a reload and a hostile storage', () => {
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => storage.set(key, String(value)),
+  };
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '' }, 'a fresh profile follows the session');
+  writeScopePreference({ mode: 'workspace', path: 'D:\\garden' });
+  assert.deepEqual(readScopePreference(), { mode: 'workspace', path: 'D:\\garden' });
+  writeScopePreference({ mode: 'all' });
+  assert.deepEqual(readScopePreference(), { mode: 'all', path: '' });
+
+  // A hand-edited or half-written row must not blank the panel.
+  storage.set(SCOPE_STORAGE_KEY, 'not json');
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '' });
+  storage.set(SCOPE_STORAGE_KEY, JSON.stringify({ mode: 'delete-everything' }));
+  assert.equal(readScopePreference().mode, 'auto', 'an unknown mode is not obeyed');
+
+  // Private mode: `localStorage` exists but throws on every access.
+  globalThis.localStorage = {
+    get item() { throw new Error('SecurityError'); },
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('SecurityError'); },
+  };
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '' });
+  assert.doesNotThrow(() => writeScopePreference({ mode: 'all' }));
+  delete globalThis.localStorage;
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '' }, 'no storage at all still answers');
 });
 
 if (failures > 0) {
