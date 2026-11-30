@@ -403,7 +403,104 @@ async function check(label, body) {
   }
 }
 
+/**
+ * A stand-in for the host's workspace/session stores.
+ *
+ * The panel reads them through a reader the plugin builds from `ctx.get`, so a
+ * check can hand it fixed rows and, more importantly, push a change the way the
+ * host does when the user switches workspace — which is the whole point of the
+ * feature and cannot be observed through a fetch stub.
+ */
+function makeScopeReader(initial = {}) {
+  const state = {
+    available: true,
+    pending: false,
+    workspaces: [],
+    session: undefined,
+    ...initial,
+  };
+  const listeners = [];
+  return {
+    state,
+    listeners,
+    read() {
+      return {
+        available: state.available,
+        pending: state.pending,
+        workspaces: state.workspaces,
+        session: state.session,
+      };
+    },
+    subscribe(listener) {
+      listeners.push(listener);
+      return () => {
+        const index = listeners.indexOf(listener);
+        if (index >= 0) listeners.splice(index, 1);
+      };
+    },
+    /** Replace what the stores report and notify, like the host does. */
+    push(next) {
+      Object.assign(state, next);
+      for (const listener of [...listeners]) listener();
+    },
+  };
+}
+
+/**
+ * The names of the rows actually listed, ignoring the detail pane.
+ *
+ * The detail pane keeps rendering the selected project even when the filters hid
+ * it, so a whole-tree text search would find "后端" in there and turn a correct
+ * panel into a failing check. A row is a button whose text starts with the name.
+ */
+function listedRows(node) {
+  const names = ['后端', '前端', '管理台', '注册中心', '小程序', '另一个项目'];
+  return buttons(node)
+    .map(textOf)
+    .filter((text) => names.some((name) => text.startsWith(name)))
+    .map((text) => names.find((name) => text.startsWith(name)));
+}
+
 // ------------------------------------------------------------------ checks ---
+
+await check('the panel scopes the list to the current workspace and follows a switch', async () => {
+  installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [
+        ...SNAPSHOT,
+        {
+          ...BACKEND,
+          id: 'ledger', name: '另一个项目', cwd: 'D:\\other\\ledger', state: 'running', steps: [],
+        },
+      ],
+    },
+  });
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\other', title: 'other' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const text = textOf(tree);
+  assert.ok(text.includes('后端'), 'the current workspace’s projects are shown');
+  assert.equal(text.includes('另一个项目'), false, 'a foreign workspace’s running project must not be listed');
+  assert.ok(text.includes('garden'), `the selector names the workspace: ${text.slice(0, 300)}`);
+
+  // Switching the workspace is pushed by the host, not polled: the panel has to
+  // redraw on the notification, otherwise the user keeps seeing the old project.
+  scope.push({ session: { id: 'session-1', cwd: 'D:\\other\\ledger' } });
+  const switched = await settle(components.body, seatProps({ scope }));
+  const switchedText = textOf(switched);
+  assert.ok(switchedText.includes('另一个项目'), 'the new workspace’s projects appear');
+  assert.equal(switchedText.includes('后端'), false, 'the previous workspace’s projects leave');
+});
 
 await check('the panel renders both projects, their states and their chips', async () => {
   installFetch();
@@ -423,6 +520,321 @@ await check('the panel renders both projects, their states and their chips', asy
   assert.ok(selectedText.includes('meta.dependsOn(names=backend)'), `the dependency chip is rendered: ${selectedText.slice(0, 260)}`);
   assert.ok(selectedText.includes('meta.restarts(count=2)'), 'the restart count of the failed project is shown');
   assert.ok(selectedText.includes('source.store(file='), 'the table source is named');
+});
+
+await check('a host that reports no workspaces degrades to the whole table and says so', async () => {
+  installFetch();
+  const scope = makeScopeReader({ available: false, workspaces: [], session: undefined });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const text = textOf(tree);
+  // The panel must still work: both configured projects are visible, because
+  // "cannot scope" is not "nothing matches".
+  assert.ok(text.includes('后端') && text.includes('前端'), `the whole table is shown: ${text.slice(0, 200)}`);
+  assert.ok(text.includes('scope.noStore'), 'and the bar names the reason instead of pretending to filter');
+});
+
+await check('a session with no workspace resolves to all and names itself', async () => {
+  installFetch();
+  // Stores are served, but this session belongs to neither list — a session the
+  // host has not attached to a workspace yet.
+  const scope = makeScopeReader({ workspaces: [{ path: 'D:\\garden', title: 'garden' }], session: { id: 'session-1' } });
+  const tree = await settle(components.body, seatProps({ scope, sessionId: 'session-unknown' }));
+  const text = textOf(tree);
+  assert.ok(text.includes('后端'), 'the fallback is the whole table');
+  assert.ok(text.includes('scope.noSession'), `the bar explains it: ${text.slice(0, 260)}`);
+});
+
+await check('a workspace with no projects names the folder and offers the two exits', async () => {
+  installFetch();
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\ledger', title: 'ledger' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\ledger' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const text = textOf(tree);
+  assert.equal(text.includes('后端'), false, 'the other workspace’s projects are not shown');
+  assert.ok(text.includes('scope.emptyWorkspace'), `the empty state names the scope: ${text.slice(0, 300)}`);
+  assert.ok(text.includes('D:\\ledger'), 'and repeats the path, so a wrong scope is obvious');
+  const labels = buttons(tree).map(textOf);
+  assert.ok(labels.includes('scope.showAll'), 'one exit widens the view');
+  assert.ok(labels.includes('scope.scanHere'), 'the other starts a scan rooted here');
+});
+
+await check('a first frame that has not arrived yet waits instead of guessing', async () => {
+  installFetch();
+  // The host answers with `phase: 'pending'` before its store snapshot is loaded.
+  // Treating that as "no workspace" would flash the whole table and label it as
+  // resolved; the panel has to say it is still waiting.
+  const scope = makeScopeReader({ pending: true, workspaces: [], session: undefined });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const text = textOf(tree);
+  assert.ok(text.includes('后端'), 'the table is still usable while the stores load');
+  assert.ok(text.includes('scope.pending'), `the bar says it is waiting, not that it filtered: ${text.slice(0, 260)}`);
+
+  // Once the real frame lands, the notice goes away and the scope takes effect.
+  scope.push({ pending: false, workspaces: [{ path: 'D:\\garden', title: 'garden' }], session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' } });
+  const settled = await settle(components.body, seatProps({ scope }));
+  const settledText = textOf(settled);
+  assert.equal(settledText.includes('scope.pending'), false, 'a loaded store stops claiming to wait');
+});
+
+await check('changing the scope never touches a running service', async () => {
+  const calls = installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [
+        ...SNAPSHOT,
+        { ...BACKEND, id: 'ledger', name: '另一个项目', cwd: 'D:\\other\\ledger', state: 'running', steps: [] },
+      ],
+    },
+  });
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\other', title: 'other' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  await settle(components.body, seatProps({ scope }));
+  scope.push({ session: { id: 'session-1', cwd: 'D:\\other\\ledger' } });
+  await settle(components.body, seatProps({ scope }));
+
+  // Switching what is *displayed* is a read-only act. A service keeps running in
+  // the workspace the user just left; nothing here may write.
+  const writes = calls.filter((call) => call.method !== 'GET');
+  assert.deepEqual(writes.map((call) => call.url), [], `scope changes are read-only, saw ${writes.length} writes`);
+});
+
+await check('the filter chips narrow the list and recount each other', async () => {
+  installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [
+        ...SNAPSHOT,
+        { ...FRONTEND, id: 'admin', name: '管理台', cwd: 'D:\\garden\\admin', role: 'frontend', state: 'stopped', dependsOn: ['backend'] },
+        { ...BACKEND, id: 'eureka', name: '注册中心', cwd: 'D:\\garden\\eureka', role: 'infra', state: 'failed', dependsOn: [] },
+      ],
+    },
+  });
+  const props = seatProps();
+  const tree = await settle(components.body, props, 14);
+  const text = textOf(tree);
+  // Fixture: api running / web failed / admin stopped / eureka failed.
+  // Chip order follows the design: roles, then states, each with a count.
+  assert.ok(text.includes('role.backend 1') && text.includes('role.frontend 2'),
+    `role chip counts the whole view: ${text.slice(0, 400)}`);
+  assert.ok(text.includes('state.running 1') && text.includes('state.stopped 1') && text.includes('state.failed 2'),
+    'state chips too');
+
+  // Click 前端: only frontends remain, and the state chips recount *within* them.
+  const frontendChip = buttons(tree).find((node) => textOf(node) === 'role.frontend 2');
+  frontendChip.props.onClick();
+  await drain();
+  const narrowed = await settle(components.body, props, 14);
+  const rows = listedRows(narrowed);
+  assert.deepEqual([...rows].sort(), ['前端', '管理台'], 'both frontends stay and nothing else');
+  const narrowedText = textOf(narrowed);
+  assert.ok(narrowedText.includes('state.failed 1') && narrowedText.includes('state.stopped 1'), 'state chips followed the role');
+  assert.ok(narrowedText.includes('state.running 0'), 'the running count is now zero');
+
+  // A chip nobody selected whose count fell to 0 stays visible, dimmed: "there are
+  // none here" is information, and a vanishing chip reads as a broken filter.
+  const runningChip = buttons(narrowed).find((node) => textOf(node) === 'state.running 0');
+  assert.ok(runningChip !== undefined, 'the zero chip is still there');
+  assert.equal(runningChip.props.style?.opacity, 0.45, 'and it is dimmed');
+
+  // Add 已停止: intersection across groups keeps exactly the stopped frontend.
+  const stoppedChip = buttons(narrowed).find((node) => textOf(node) === 'state.stopped 1');
+  stoppedChip.props.onClick();
+  await drain();
+  const both = await settle(components.body, props, 14);
+  assert.deepEqual(listedRows(both), ['管理台'], 'the stopped frontend alone');
+
+  // Reset clears role/state/query but keeps the workspace scope — different layer.
+  const reset = buttons(both).find((node) => textOf(node) === 'filter.reset');
+  reset.props.onClick();
+  await drain();
+  const after = await settle(components.body, props, 14);
+  assert.deepEqual([...listedRows(after)].sort(), ['前端', '后端', '注册中心', '管理台'], 'the chips released the list');
+});
+
+await check('the filtered list groups by role and skips a lone header', async () => {
+  installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [...SNAPSHOT],
+    },
+  });
+  const props = seatProps();
+  const tree = await settle(components.body, props, 14);
+  // backend(running) + frontend(failed): two groups, so both headers render.
+  const text = textOf(tree);
+  assert.ok(text.includes('role.backend 1/1') && text.includes('role.frontend 0/1'),
+    `headers name the role with running/total: ${text.slice(0, 400)}`);
+
+  // Narrow to one role and the headers become noise: the chip says what you picked.
+  const backendChip = buttons(tree).find((node) => textOf(node)?.startsWith('role.backend'));
+  backendChip.props.onClick();
+  await drain();
+  const single = await settle(components.body, props, 14);
+  const singleText = textOf(single);
+  assert.equal(/role\.(backend|frontend|service|infra) [0-9]+\/[0-9]+/.test(singleText), false,
+    'no section headers for a single group');
+  assert.ok(singleText.includes('后端'), 'the row itself is still there');
+});
+
+await check('searching matches name, id, command and cwd, escapes stripped', async () => {
+  installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [
+        ...SNAPSHOT,
+        { ...BACKEND, id: 'uni', name: '小程序', cwd: 'D:\\garden\\mp', role: 'frontend', state: 'stopped', command: 'npm run \u001b[31mdev:mp\u001b[0m', dependsOn: [] },
+      ],
+    },
+  });
+  const props = seatProps();
+  const tree = await settle(components.body, props, 14);
+  const box = findAll(tree, (node) => node.type === 'input' && node.props.placeholder === 'filter.query');
+  assert.equal(box.length, 1, 'the search box rendered');
+
+  // The escape sequences inside the stored command must not break the match.
+  box[0].props.onChange({ target: { value: 'DEV:MP' } });
+  await drain();
+  const hit = await settle(components.body, props, 14);
+  assert.deepEqual(listedRows(hit), ['小程序'], 'command matches, case-folded and ANSI-stripped');
+
+  // A folder that exists in no chip label still matches through cwd.
+  box[0].props.onChange({ target: { value: 'garden/mp' } });
+  await drain();
+  const byCwd = await settle(components.body, props, 14);
+  assert.deepEqual(listedRows(byCwd), ['小程序'], 'cwd matches too');
+});
+
+await check('the bulk buttons rename themselves to the workspace, not 全部', async () => {
+  installFetch();
+  // A resolvable workspace means the button can no longer claim to touch everything.
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const labels = buttons(tree).map(textOf);
+  assert.ok(labels.includes('action.startWorkspace'), `start says 本工作区: ${labels.join('|')}`);
+  assert.ok(labels.includes('action.stopWorkspace'), 'stop says 本工作区');
+  assert.equal(labels.includes('action.startAll'), false, 'it is no longer labelled 全部');
+});
+
+await check('a scoped start posts the visible ids and names what it widened to', async () => {
+  const calls = installFetch({
+    '/start-all': { ok: true, results: [], projects: SNAPSHOT, failed: [], blocked: [], cancelled: false, scope: ['backend', 'frontend'], startedBeyondScope: ['shared'] },
+  });
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const start = buttons(tree).find((node) => textOf(node) === 'action.startWorkspace');
+  start.props.onClick();
+  await drain();
+  await drain();
+  const posted = calls.find((call) => call.url.endsWith('/start-all'));
+  assert.equal(posted.method, 'POST', 'the start button posts');
+  assert.deepEqual(JSON.parse(posted.body).ids, ['backend', 'frontend'], 'it sends exactly the visible rows');
+  const done = await settle(components.body, seatProps({ scope }));
+  // The host pulled in a dependency that was not in the view; the panel has to
+  // admit it rather than leave the workspace looking like it grew by itself.
+  assert.ok(textOf(done).includes('notice.startedBeyond(count=1,names=shared)'), `widening is reported: ${textOf(done).slice(-200)}`);
+});
+
+await check('a scoped stop reports services left running against a dead dependency', async () => {
+  const calls = installFetch({
+    '/stop-all': { ok: true, projects: SNAPSHOT, dependentsAtRisk: [{ id: 'web2', name: '另一前端' }] },
+  });
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  const stop = buttons(tree).find((node) => textOf(node) === 'action.stopWorkspace');
+  stop.props.onClick();
+  await drain();
+  await drain();
+  const posted = calls.find((call) => call.url.endsWith('/stop-all'));
+  assert.deepEqual(JSON.parse(posted.body).ids, ['backend', 'frontend'], 'stop also stays inside the view');
+  const done = await settle(components.body, seatProps({ scope }));
+  // Stopping never crosses the view, so a dependent elsewhere is now broken; saying
+  // it now beats the user learning it from a connection error three minutes later.
+  assert.ok(textOf(done).includes('notice.dependentsAtRisk(count=1,names=另一前端)'), 'the at-risk dependent is named');
+});
+
+await check('an empty view disables the bulk buttons instead of firing a no-op', async () => {
+  installFetch();
+  // A workspace with no configured services at all: the buttons have nothing to act on.
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\empty', title: 'empty' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  // Switch the scope to the workspace nobody has configured.
+  const select = findAll(tree, (node) => node.type === 'select')[0];
+  select.props.onChange({ target: { value: 'D:\\empty' } });
+  await drain();
+  const emptied = await settle(components.body, seatProps({ scope }));
+  const start = buttons(emptied).find((node) => textOf(node) === 'action.startWorkspace');
+  assert.ok(start !== undefined, 'the button is still drawn');
+  assert.ok(start.props.style.opacity > 0 && start.props.style.opacity <= 0.5, `and visibly disabled: ${start.props.style.opacity}`);
+});
+
+await check('a row whose dependency lives outside the view carries a ↗ badge', async () => {
+  // The workspace holds only the frontend; its backend sits in another folder.
+  installFetch({
+    '/status': {
+      ok: true, version: 2, source: 'store', storeFile: TABLE.storeFile, problems: [],
+      projects: [
+        { ...FRONTEND, state: 'stopped', detail: '', startedAtMs: 1, endedAtMs: 2, exitCode: null, restarts: 0, steps: [], lastSeq: 0, firstRetainedSeq: 0 },
+        // The frontend depends on `backend` (from FRONTEND.dependsOn); giving the
+        // out-of-view row that same id is what makes the edge cross the view.
+        { ...BACKEND, id: 'backend', name: '共享后端', cwd: 'D:\\common\\backend', state: 'stopped', detail: '', startedAtMs: 1, endedAtMs: 2, exitCode: null, restarts: 0, steps: [], lastSeq: 0, firstRetainedSeq: 0 },
+      ],
+    },
+  });
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-uniapp' },
+  });
+  const tree = await settle(components.body, seatProps({ scope }));
+  assert.deepEqual(listedRows(tree), ['前端'], 'only the frontend is in view');
+  const badge = findAll(tree, (node) => textOf(node).startsWith('↗'))[0];
+  assert.ok(badge !== undefined, 'the row shows a cross-view dependency badge');
+  assert.ok(String(badge.props.title).includes('notice.crossDep'), 'and its tooltip names the dependency');
+  // Clicking it selects the dependency so its log — not the frontend's — shows why it is blocked.
+  badge.props.onClick({ stopPropagation: () => {} });
+  await drain();
+  const jumped = await settle(components.body, seatProps({ scope }));
+  assert.ok(textOf(jumped).includes('共享后端'), 'the detail pane switched to the dependency service');
 });
 
 await check('the detail pane offers start/stop, restart, edit and delete', async () => {
@@ -566,6 +978,89 @@ await check('the header pill renders nothing when no project is configured', asy
   });
   const tree = await settle(components.header, seatProps({ openPanel: () => true }));
   assert.equal(tree, null, 'an empty table leaves the session header alone');
+});
+
+await check('the pill counts the current workspace and admits what runs elsewhere', async () => {
+  const calls = installFetch({
+    '/status': {
+      ok: true, version: 2, source: 'store', storeFile: TABLE.storeFile, problems: [],
+      projects: [
+        ...SNAPSHOT,
+        // A live service in a workspace this session is not looking at.
+        { ...BACKEND, id: 'ledger', name: '账本', cwd: 'D:\\other\\ledger\\api', state: 'running', steps: [], detail: '' },
+      ],
+    },
+  });
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\other', title: 'other' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.header, seatProps({ openPanel: () => true, scope }), 12);
+  const text = textOf(tree);
+  // Global would be running=2,total=3. The pill is not a global counter any more.
+  assert.ok(text.includes('header.summary(running=1,total=2)'), `the pill counts this workspace: ${text}`);
+  assert.equal(text.includes('total=3'), false, 'the foreign service is not in the count');
+  // But it is in the tooltip: silence about it is how "everything is asleep" lies.
+  const tooltip = String(tree.props.title);
+  assert.ok(tooltip.includes('header.elsewhere(count=1)'), `the tooltip names the hidden live service: ${tooltip}`);
+  assert.ok(tooltip.includes('garden'), 'and says which workspace the numbers describe');
+
+  // The pill's action is scoped the same way the panel's is — no whole-table POST
+  // from a control that reads one workspace.
+  const action = buttons(tree)[1];
+  assert.equal(textOf(action), 'action.stopWorkspace', 'the button names the scope it acts on');
+  action.props.onClick();
+  await drain();
+  await drain();
+  const stop = calls.find((entry) => entry.url.endsWith('/stop-all'));
+  assert.deepEqual(JSON.parse(stop.body).ids, ['backend', 'frontend'], 'it stops this workspace only');
+
+  // Switching the workspace moves every number without a page reload — the pill
+  // subscribes to the same stores the panel does.
+  scope.push({ session: { id: 'session-1', cwd: 'D:\\other\\ledger\\api' } });
+  const moved = await settle(components.header, seatProps({ openPanel: () => true, scope }), 12);
+  assert.ok(textOf(moved).includes('header.summary(running=1,total=1)'), `the pill followed the switch: ${textOf(moved)}`);
+});
+
+await check('pill counts ignore the panel’s chips — by design', async () => {
+  installFetch();
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  // Refine the shared preference to only frontends. The panel would list one row;
+  // the pill still reports the whole workspace: a backend running behind a hidden
+  // chip is running. The divergence is the contract, so it gets its own check.
+  globalThis.localStorage = {
+    store: {},
+    getItem(key) { return this.store[key] ?? null; },
+    setItem(key, value) { this.store[key] = String(value); },
+  };
+  globalThis.localStorage.setItem('dsh-dev-runner.scope', JSON.stringify({ mode: 'auto', path: '', roles: ['frontend'], states: [], query: '' }));
+  try {
+    const tree = await settle(components.header, seatProps({ openPanel: () => true, scope }), 12);
+    assert.ok(textOf(tree).includes('header.summary(running=1,total=2)'), `chips do not shrink the pill: ${textOf(tree)}`);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
+
+await check('the tab chip names the workspace and falls back clean', async () => {
+  const tab = { title: undefined, actions: {} };
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden\\garden-api', title: 'D:\\garden\\garden-api' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const chip = await settle(components.title, { ...seatProps(), scope, useTabInfo: () => ({ tab }) });
+  assert.ok(textOf(chip).includes('title · garden-api'), `the chip names the workspace: ${textOf(chip)}`);
+
+  // Nothing resolved: the plain title, no separator, no `undefined`.
+  const lost = makeScopeReader({ workspaces: [], session: undefined });
+  const bare = await settle(components.title, { ...seatProps(), scope: lost, useTabInfo: () => ({ tab }) });
+  assert.equal(textOf(bare), '▶title', 'an unresolved workspace leaves the plain title alone');
 });
 
 await check('a scan result renders one checkbox per command, with its evidence', async () => {
@@ -838,7 +1333,11 @@ await check('an untouched panel slows its polling instead of retrying every seco
   // the decision that uses them. The cadence itself is observable in the browser
   // (leave the panel alone, `/dev-runner/api/status` drops to one call per quiet
   // window); re-deriving the scheduler here would only re-test the stub.
-  const text = readFileSync('C:\\Users\\1\\.dsh\\plugins\\dsh-dev-runner\\lib\\client.js', 'utf8');
+  //
+  // Read from this checkout: an installed copy under a hard-coded home directory
+  // makes the check depend on whose machine ran `npm install`, which is how it
+  // came to pass for one author and fail for everyone else.
+  const text = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
   const value = (name) => Number((text.match(new RegExp(`const ${name} = ([0-9_]+);`, 'u')) ?? [])[1]?.replaceAll('_', ''));
   const fast = value('POLL_MS');
   const slow = value('POLL_QUIET_MS');

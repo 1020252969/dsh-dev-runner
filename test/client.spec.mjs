@@ -200,7 +200,12 @@ test('both locale dictionaries define the same keys', () => {
   assert.deepEqual(missingInZh, [], `Chinese is missing: ${missingInZh.join(', ')}`);
 });
 
-const { ansiSpans, stripAnsi, projectToDraft, draftToProject, draftProblems, discoveryPlan, optionKey } = plugin.testing;
+const {
+  ansiSpans, stripAnsi, projectToDraft, draftToProject, draftProblems, discoveryPlan, optionKey,
+  normalizePath, projectWorkspace, resolveWorkspace, applyFilters,
+  applyRefine, sortByDependency, groupByRole, scopedAction, workspaceShortName, pillView,
+  readScopePreference, writeScopePreference, SCOPE_STORAGE_KEY,
+} = plugin.testing;
 const t = (key, params) => {
   if (params === undefined) return key;
   return `${key}(${Object.entries(params).map(([name, value]) => `${name}=${value}`).join(',')})`;
@@ -406,6 +411,317 @@ test('an unpicked candidate produces nothing, and a dependency may be unpicked',
   assert.deepEqual(orphan.map((project) => project.id), ['garden-uniapp']);
   assert.deepEqual(orphan[0].dependsOn, ['garden-api'],
     'the declared dependency survives even though that candidate was not picked');
+});
+
+test('a project belongs to the deepest workspace that contains it', () => {
+  const shallow = { path: 'D:\\workspace', title: 'workspace' };
+  const deep = { path: 'D:/workspace/garden', title: 'garden' };
+  const workspaces = [shallow, deep];
+  // Deepest wins: D:\workspace is where repositories are parked, D:\workspace\garden
+  // is the one being worked on, and its services must not leak into the parent.
+  assert.equal(projectWorkspace({ cwd: 'D:\\workspace\\garden\\api' }, workspaces), deep);
+  assert.equal(projectWorkspace({ cwd: 'D:\\workspace\\other' }, workspaces), shallow);
+  assert.equal(projectWorkspace({ cwd: 'D:\\workspace\\garden' }, workspaces), deep,
+    'the workspace folder itself counts as inside it');
+  // Ancestor means whole segments: a naive prefix compare would call this a match.
+  assert.equal(projectWorkspace({ cwd: 'D:\\work\\garden' }, workspaces), undefined,
+    'D:\\work is not an ancestor of D:\\workspace');
+  assert.equal(projectWorkspace({ cwd: 'd:\\WORKSPACE\\Garden\\Api' }, workspaces), deep,
+    'a Windows path matches case-insensitively and through either separator');
+  assert.equal(projectWorkspace({ cwd: '/SRV/api' }, [{ path: '/srv' }]), undefined,
+    'a POSIX path stays case-sensitive');
+  const posixRoot = { path: '/srv/' };
+  assert.equal(projectWorkspace({ cwd: '/srv/api' }, [posixRoot]), posixRoot,
+    'a trailing separator on the workspace root does not hide it');
+  assert.equal(projectWorkspace({ cwd: '' }, workspaces), undefined);
+  assert.equal(projectWorkspace(undefined, workspaces), undefined);
+});
+
+test('a path is normalised for comparison without losing its identity', () => {
+  assert.equal(normalizePath('D:\\workspace\\garden'), 'd:/workspace/garden');
+  assert.equal(normalizePath('D:/workspace/garden/'), 'd:/workspace/garden');
+  assert.equal(normalizePath('D:\\\\workspace///garden'), 'd:/workspace/garden');
+  assert.equal(normalizePath('D:\\'), 'd:/', 'a drive root keeps its separator');
+  assert.equal(normalizePath('/'), '/', 'a POSIX root keeps its separator');
+  assert.equal(normalizePath('/srv/Api'), '/srv/Api', 'no drive letter means no case folding');
+  assert.equal(normalizePath(''), '');
+});
+
+test('the current workspace comes from the session, then from the workspace list', () => {
+  const garden = { path: 'D:\\workspace\\garden', title: 'garden', sessionIds: ['session-1'] };
+  const other = { path: 'D:\\workspace\\other', title: 'other', sessionIds: ['session-2'] };
+  const workspaces = [garden, other];
+
+  // The session's own folder is the most precise answer, and it is what a session
+  // opened on a subdirectory needs — the workspace row alone would be the parent.
+  const bySession = resolveWorkspace({ cwd: 'D:\\workspace\\garden\\api' }, workspaces, 'session-1');
+  assert.equal(bySession.path, 'D:\\workspace\\garden\\api');
+  assert.equal(bySession.found, true);
+
+  // A folder no workspace was registered over is still a scope: the title falls
+  // back to the folder name rather than becoming empty.
+  const loose = resolveWorkspace({ cwd: 'C:\\scratch\\tmp' }, workspaces, 'session-1');
+  assert.equal(loose.path, 'C:\\scratch\\tmp');
+  assert.equal(loose.title, 'tmp');
+
+  // No cwd on the session: the workspace that lists this session owns it.
+  const byMembership = resolveWorkspace({ id: 'session-2' }, workspaces, 'session-2');
+  assert.equal(byMembership.path, 'D:\\workspace\\other');
+  assert.equal(byMembership.title, 'other');
+
+  // The panel can be mounted with no session at all (the guide page), and the host
+  // may not serve either store. Both mean "no scope", which the caller turns into
+  // the explicit 全部 fallback — never into a silently empty list.
+  const missing = resolveWorkspace(undefined, workspaces, 'session-9');
+  assert.equal(missing.found, false);
+  assert.equal(resolveWorkspace({ id: 'session-9' }, workspaces, 'session-9').found, false);
+  assert.equal(resolveWorkspace({ id: 'session-1' }, [], 'session-1').found, false);
+  assert.equal(resolveWorkspace(undefined, undefined, '').found, false);
+  // A session that carries no folder is not "no scope" — the workspace that lists
+  // it still answers, so an empty cwd falls through to membership.
+  assert.equal(resolveWorkspace({ id: 'session-1', cwd: '' }, workspaces, 'session-1').path,
+    'D:\\workspace\\garden');
+  assert.equal(resolveWorkspace({ id: 'session-9', cwd: '' }, workspaces, 'session-9').found, false);
+});
+
+test('the workspace scope decides which projects the view shows', () => {
+  const workspaces = [
+    { path: 'D:\\workspace', title: 'workspace' },
+    { path: 'D:\\workspace\\garden', title: 'garden' },
+  ];
+  const projects = [
+    { id: 'api', name: 'api', cwd: 'D:\\workspace\\garden\\api' },
+    { id: 'web', name: 'web', cwd: 'D:\\workspace\\garden\\web' },
+    { id: 'other', name: 'other', cwd: 'D:\\workspace\\other' },
+    { id: 'stray', name: 'stray', cwd: 'C:\\scratch' },
+  ];
+  const ids = (filter) => applyFilters(projects, filter, workspaces).visible.map((project) => project.id);
+
+  assert.deepEqual(ids({ mode: 'all' }), ['api', 'web', 'other', 'stray'],
+    'the all scope is today’s behaviour: the whole table');
+  assert.deepEqual(ids({ mode: 'workspace', path: 'D:\\workspace\\garden' }), ['api', 'web']);
+  assert.deepEqual(ids({ mode: 'workspace', path: 'D:\\workspace' }), ['other'],
+    'the shallower root keeps only what the deeper one does not claim');
+  // An unresolvable session cannot scope anything, so auto falls back to the whole
+  // table instead of showing nothing and looking broken.
+  assert.deepEqual(ids({ mode: 'auto', path: '' }), ['api', 'web', 'other', 'stray']);
+  assert.deepEqual(ids({ mode: 'other' }), ['stray']);
+  assert.deepEqual(ids({ mode: 'workspace', path: 'D:\\workspace\\empty' }), []);
+  // A workspace given with different separators or case still matches its projects.
+  assert.deepEqual(ids({ mode: 'workspace', path: 'd:/workspace/garden/' }), ['api', 'web']);
+
+  const view = applyFilters(projects, { mode: 'auto', path: 'D:\\workspace\\garden' }, workspaces);
+  assert.equal(view.hidden, 2, 'how many the scope removed, for the “另有 N 个” notice');
+  assert.equal(view.outside, 1, 'projects belonging to no workspace at all');
+  assert.deepEqual(view.workspaceCounts, [
+    { key: 'd:/workspace/garden', title: 'garden', count: 2 },
+    { key: 'd:/workspace', title: 'workspace', count: 1 },
+    // The unowned bucket is selectable on its own and carries no title: the
+    // component renders its own label for it.
+    { key: 'other', title: '', count: 1 },
+  ], 'deepest root first, so a workspace and its parent do not read as one row');
+  assert.deepEqual(applyFilters([], { mode: 'all' }, []).visible, []);
+  assert.deepEqual(applyFilters(projects, { mode: 'nonsense' }, workspaces).visible.map((p) => p.id),
+    ['api', 'web', 'other', 'stray'], 'an unknown mode must not hide anything');
+});
+
+test('the scope choice survives a reload and a hostile storage', () => {
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, value) => storage.set(key, String(value)),
+  };
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '', roles: [], states: [], query: '' },
+    'a fresh profile follows the session and filters nothing');
+  writeScopePreference({ mode: 'workspace', path: 'D:\\garden', roles: ['backend'], states: [], query: 'dev' });
+  assert.deepEqual(readScopePreference(), { mode: 'workspace', path: 'D:\\garden', roles: ['backend'], states: [], query: 'dev' });
+  writeScopePreference({ mode: 'all' });
+  assert.deepEqual(readScopePreference(), { mode: 'all', path: '', roles: [], states: [], query: '' });
+
+  // A hand-edited or half-written row must not blank the panel.
+  storage.set(SCOPE_STORAGE_KEY, 'not json');
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '', roles: [], states: [], query: '' });
+  storage.set(SCOPE_STORAGE_KEY, JSON.stringify({ mode: 'delete-everything' }));
+  assert.equal(readScopePreference().mode, 'auto', 'an unknown mode is not obeyed');
+  storage.set(SCOPE_STORAGE_KEY, JSON.stringify({ mode: 'auto', roles: ['backend', 'ghost', 7], states: 'nope' }));
+  assert.deepEqual(readScopePreference().roles, ['backend'], 'unknown chips are dropped, not trusted');
+  assert.deepEqual(readScopePreference().states, [], 'a non-list becomes no selection');
+
+  // Private mode: `localStorage` exists but throws on every access.
+  globalThis.localStorage = {
+    get item() { throw new Error('SecurityError'); },
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('SecurityError'); },
+  };
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '', roles: [], states: [], query: '' });
+  assert.doesNotThrow(() => writeScopePreference({ mode: 'all' }));
+  delete globalThis.localStorage;
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '', roles: [], states: [], query: '' }, 'no storage at all still answers');
+});
+
+test('the role, state and query groups narrow a workspace view union-in-group, intersect-across', () => {
+  const rows = [
+    { id: 'api', name: '后端', role: 'backend', state: 'running', cwd: 'D:\\garden\\api', command: 'mvn spring-boot:run', dependsOn: [] },
+    { id: 'web', name: '前端', role: 'frontend', state: 'running', cwd: 'D:\\garden\\web', command: 'npm run dev', dependsOn: ['api'] },
+    { id: 'admin', name: '管理台', role: 'frontend', state: 'stopped', cwd: 'D:\\garden\\admin', command: 'npm run dev', dependsOn: ['api'] },
+    { id: 'eureka', name: '注册中心', role: 'infra', state: 'failed', cwd: 'D:\\garden\\eureka', command: 'java -jar eureka.jar', dependsOn: [] },
+    { id: 'migrate', name: '迁移', role: 'service', state: 'done', cwd: 'D:\\garden\\db', command: 'flyway migrate', dependsOn: [] },
+  ];
+  const empty = { roles: [], states: [], query: '' };
+  assert.deepEqual(applyRefine(rows, empty).visible.map((row) => row.id),
+    ['api', 'web', 'admin', 'eureka', 'migrate'], 'nothing selected keeps everything');
+
+  // Union inside a group: two roles means both.
+  assert.deepEqual(applyRefine(rows, { ...empty, roles: ['backend', 'infra'] }).visible.map((row) => row.id),
+    ['api', 'eureka']);
+  // Intersection across groups: role AND state.
+  assert.deepEqual(applyRefine(rows, { ...empty, roles: ['frontend'], states: ['stopped'] }).visible.map((row) => row.id),
+    ['admin']);
+  // `done` is its own bucket: a finished one-shot must not hide inside "stopped".
+  assert.deepEqual(applyRefine(rows, { ...empty, states: ['done'] }).visible.map((row) => row.id),
+    ['migrate']);
+  // An unknown state reads as stopped, the same way the list already labels it.
+  assert.equal(applyRefine([{ id: 'x', state: 'weird' }], { ...empty, states: ['stopped'] }).visible.length, 1);
+
+  // Query folds case and covers the four readable fields.
+  for (const needle of ['FLYWAY', 'D:\\garden\\web', 'eureka', 'admin']) {
+    assert.equal(applyRefine(rows, { ...empty, query: needle }).visible.length >= 1, true, `${needle} matches`);
+  }
+  assert.equal(applyRefine(rows, { ...empty, query: 'nope' }).visible.length, 0);
+  // ANSI must not split the word it decorates.
+  const coloured = [{ id: 'api', name: 'a', role: 'backend', state: 'running', cwd: 'C:\\a', command: 'mvn \u001b[31mspring\u001b[0m-boot:run' }];
+  assert.equal(applyRefine(coloured, { ...empty, query: 'spring-boot' }).visible.length, 1);
+
+  // Every chip counts with the *other* conditions applied, so selecting a role
+  // renumbers the state chips instead of leaving the whole-table totals behind.
+  const counts = applyRefine(rows, { ...empty, roles: ['frontend'] }).counts;
+  assert.equal(counts.states.running, 1, 'only one frontend is running');
+  assert.equal(counts.states.stopped, 1);
+  assert.equal(counts.states.failed, 0, 'the infra failure is out of the selected role');
+  assert.equal(applyRefine(rows, { ...empty, states: ['running'] }).counts.roles.backend, 1);
+  assert.equal(applyRefine(rows, { ...empty, states: ['running'] }).counts.roles.infra, 0);
+  // A chip nobody selected still reports what a click would find.
+  assert.equal(applyRefine(rows, { ...empty, query: 'dev' }).counts.roles.frontend, 2);
+});
+
+test('a filtered list comes back in dependency order', () => {
+  const rows = [
+    { id: 'web', role: 'frontend', dependsOn: ['api'] },
+    { id: 'gateway', role: 'service', dependsOn: ['web', 'api'] },
+    { id: 'api', role: 'backend', dependsOn: [] },
+  ];
+  assert.deepEqual(sortByDependency(rows).map((row) => row.id), ['api', 'web', 'gateway']);
+  // A dependency the view filtered away is not an error and not a dropped row.
+  assert.deepEqual(sortByDependency([{ id: 'web', dependsOn: ['gone'] }]).map((row) => row.id), ['web']);
+  assert.deepEqual(sortByDependency([]), [], 'an empty group stays empty');
+});
+
+test('a filtered list comes back grouped by role, headers only when there is more than one', () => {
+  const rows = [
+    { id: 'web', role: 'frontend', state: 'stopped', dependsOn: ['api'] },
+    { id: 'api', role: 'backend', state: 'running', dependsOn: [] },
+    { id: 'admin', role: 'frontend', state: 'running', dependsOn: ['api', 'web'] },
+    { id: 'eureka', role: 'infra', state: 'failed', dependsOn: [] },
+  ];
+  const groups = groupByRole(rows);
+  assert.equal(groups.length, 3, 'backend, frontend, infra');
+  assert.deepEqual(groups.map((group) => group.role), ['backend', 'frontend', 'infra'], 'chip order, not first-seen');
+  assert.deepEqual(groups[1].projects.map((row) => row.id), ['web', 'admin'], 'a frontend that depends on another comes after it');
+  assert.deepEqual([groups[1].running, groups[1].total], [1, 2], 'the header count is live/total');
+  assert.deepEqual([groups[0].running, groups[0].total], [1, 1]);
+  assert.deepEqual([groups[2].running, groups[2].total], [0, 1]);
+
+  const single = groupByRole([{ id: 'api', role: 'backend', state: 'running' }, { id: 'worker', role: 'backend', state: 'stopped' }]);
+  assert.equal(single.length, 1, 'one group only');
+  assert.equal(single[0].header, false, 'and the caller is told not to draw a header for it');
+  assert.deepEqual(groupByRole([]), [], 'nothing visible means nothing grouped');
+});
+
+test('the bulk buttons act on the view, and say so, except under 全部', () => {
+  const rows = [
+    { id: 'api', name: '后端' },
+    { id: 'web', name: '前端' },
+  ];
+  const view = (mode, visible) => ({ effective: { mode }, visible });
+
+  // 全部: today's whole-table request — no ids, so the host takes every row.
+  const all = scopedAction(view('all', rows), t, true);
+  assert.equal(all.label, 'action.startAll', 'the label is unchanged under 全部');
+  assert.equal(all.ids, null, 'no id list means the whole table');
+  assert.equal(all.empty, false, 'a non-empty view is actionable');
+
+  // A workspace scope renames the button: it no longer means "everything".
+  const ws = scopedAction(view('workspace', rows), t, false);
+  assert.equal(ws.label, 'action.stopWorkspace', 'stop says 本工作区');
+  assert.deepEqual(ws.ids, ['api', 'web'], 'the request names exactly the visible rows');
+  assert.equal(ws.scopeNote, 'notice.scopedCount(count=2)', 'and the tooltip counts them');
+
+  // The auto mode resolves to a concrete path upstream, so it behaves like
+  // workspace here; the two share a label because both act on one workspace.
+  assert.equal(scopedAction(view('auto', rows), t, true).label, 'action.startWorkspace');
+  // 其它 is a scope too, not the whole table — its button must not imply otherwise.
+  assert.deepEqual(scopedAction(view('other', rows), t, true).ids, ['api', 'web'], '其它 acts on its rows only');
+
+  // An empty view is a reason, not a request: no-op POSTs confuse more than they help.
+  const empty = scopedAction(view('workspace', []), t, true);
+  assert.equal(empty.empty, true, 'the button knows it has nothing to act on');
+});
+
+test('a workspace’s short name is the last path element, with junk trimmed', () => {
+  assert.equal(workspaceShortName('D:\\garden\\garden-api', ''), 'garden-api', 'basename of a Windows path');
+  assert.equal(workspaceShortName('D:\\garden\\', ''), 'garden', 'a trailing separator is not a name');
+  assert.equal(workspaceShortName('/srv/api/', ''), 'api', 'posix works too');
+  assert.equal(workspaceShortName('', 'D:\\x\\y'), 'y', 'no title falls back to the path');
+  assert.equal(workspaceShortName('花园服务', 'D:\\x\\y'), '花园服务', 'a real title wins over the path');
+  assert.equal(workspaceShortName('', ''), '', 'nothing resolves to nothing, never a stray separator');
+  assert.equal(workspaceShortName(undefined, undefined), '', 'missing input stays empty');
+});
+
+test('the pill counts the workspace, not the chips, and names what it hides', () => {
+  const running = { id: 'a', state: 'running' };
+  const starting = { id: 'b', state: 'starting' };
+  const stopped = { id: 'c', state: 'stopped' };
+  const failed = { id: 'd', state: 'failed' };
+  // A useScopeView-shaped object: workspace-level visible rows, the hidden live
+  // count from applyFilters, and the resolved workspace for the tooltip name.
+  const base = {
+    visible: [running, starting, stopped, failed],
+    effective: { mode: 'workspace', path: 'D:\\garden' },
+    resolved: { found: true, title: 'D:\\projects\\garden', path: 'D:\\garden' },
+    hiddenLive: 2,
+  };
+  const pill = pillView(base, t);
+  assert.deepEqual([pill.running, pill.total], [2, 4], 'a failed service is visible but not running');
+  assert.equal(pill.summary, 'header.summary(running=2,total=4)');
+  assert.equal(pill.elsewhere, 2, 'the hidden live services are reported');
+  assert.equal(pill.elsewhereNote, 'header.elsewhere(count=2)');
+  assert.equal(pill.scoped, true, 'the tooltip says which workspace this is');
+  assert.equal(pill.name, 'garden', 'short name from the deepest path element');
+
+  // 全部 covers everything, so there is nothing outside the pill to warn about —
+  // the elsewhere line would be a contradiction, not a caveat.
+  const all = pillView({ ...base, effective: { mode: 'all' }, resolved: { found: false } }, t);
+  assert.equal(all.elsewhere, 0, 'the whole table leaves nothing elsewhere');
+  assert.equal(all.scoped, false, 'and the tooltip stays unscoped');
+
+  // 其它 is the outside on purpose; warning about the outside would be absurd.
+  const other = pillView({ ...base, effective: { mode: 'other' }, resolved: { found: false } }, t);
+  assert.equal(other.elsewhere, 0, 'the other-workspaces view hides nothing that matters');
+});
+
+test('the scope view counts services running outside it, for the pill', () => {
+  const projects = [
+    { id: 'api', cwd: 'D:\\garden\\api', state: 'running' },
+    { id: 'web', cwd: 'D:\\garden\\web', state: 'stopped' },
+    { id: 'other', cwd: 'D:\\workspace\\other', state: 'running' },
+    { id: 'stray', cwd: 'C:\\scratch', state: 'starting' },
+    { id: 'dead', cwd: 'C:\\scratch2', state: 'failed' },
+  ];
+  const view = applyFilters(projects, { mode: 'workspace', path: 'D:\\garden' }, []);
+  assert.equal(view.hidden, 3, 'three rows leave the view');
+  assert.equal(view.hiddenLive, 2, 'two of them are live — the pill has to say so');
+  // The whole-table view hides nothing, live included.
+  assert.equal(applyFilters(projects, { mode: 'all' }, []).hiddenLive, 0);
 });
 
 if (failures > 0) {

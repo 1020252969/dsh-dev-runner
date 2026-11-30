@@ -7,9 +7,48 @@ Ordered so each step only depends on the ones above it.
 
 ```bash
 npm install              only for @deepseek-ai/schemastery (peer + dev)
-npm test                 147 checks: 38 discovery, 16 store, 6 config, 44 host, 21 client, 22 render
-npm pack --dry-run       14 files, ~100 kB packed / ~334 kB unpacked
+npm test                 182 checks: 38 discovery, 16 store, 6 config, 50 host, 33 client, 39 render
+npm pack --dry-run       14 files, ~117 kB packed / ~394 kB unpacked
 ```
+
+   1b. 0.4.0 — what the workspace-filter work was verified with
+
+The behaviour change: the sidebar list, the header pill and the bulk
+start/stop buttons now follow the current workspace instead of showing and
+controlling the whole table (spec §3–§6, tickets 01–05 in
+`.scratch/workspace-filter/issues/`).
+
+Verified **automatically** — each claim below is a check that fails if the
+behaviour regresses:
+
+| Claim | Check |
+| --- | --- |
+| Switching workspace re-lists the panel without a reload | `the panel scopes the list to the current workspace and follows a switch` (render) |
+| Another workspace's running project is not listed here | same check, second assertion |
+| A host with no workspace capability degrades to the whole table | `a host that reports no workspaces degrades to the whole table and says so` (render) |
+| Stopping never widens to what depends on the named ids | `/stop-all` tests in host.spec.mjs (`dependentsAtRisk`, dependants stay running) |
+| Starting pulls in an out-of-view dependency and reports it | `/start-all` scope tests in host.spec.mjs (`startedBeyondScope`) |
+| The pill counts the workspace, not the chips | `the pill counts the current workspace…` and `pill counts ignore the panel's chips — by design` (render) |
+| The tab title names the workspace, and falls back clean | `the tab chip names the workspace and falls back clean` (render) |
+| Chinese and English locale keys stay in sync | the locale-parity test in client.spec.mjs |
+
+**Not** verified by hand on a live host, and therefore not claimed: the four
+acceptance steps need the plugin reinstalled into the profile and the host
+restarted — the running host still has 0.3.2, whose `/start-all` has no
+`{ ids }` support at all, so a manual run against it would exercise the old
+code and prove nothing. Walk these after installing 0.4.0:
+
+- [ ] switch workspace → the list follows it
+- [ ] stop this workspace → another workspace's running service keeps running
+- [ ] start only the frontend → its out-of-view dependency is started and the notice says so
+- [ ] host without workspaces → panel still usable, reading the whole table
+
+Repackaging (done): `npm pack` → extract → `import()` from the extracted copy
+(`Config`, `Runner`, `createHandler`, `discoverProjects`, `ProjectStore` all
+resolve), the shipped `lib/index.js` contains the scoped `startAll`/`stopAll`
+and `lib/client.js` contains `pillView`, `dsh.bundle.patch` resolves inside the
+tarball. `npm pack --dry-run` exits 0; `total files: 14` matches the list above
+(no new files were added, so `files` is unchanged).
 
 Reinstall into a profile after changing `lib/` (a `file:` dependency is copied,
 not linked, so editing the checkout changes nothing on its own):
@@ -21,6 +60,27 @@ dsh plugin --profile <name> add 'file:/path/to/dsh-dev-runner'
 
 A **host restart** is required after replacing an installed bundle: the loader
 keeps the previous JS generation until it recomposes.
+
+0.4.0 install (done, this machine, `desktop` profile):
+
+```bash
+npm pack                                                     # dsh-dev-runner-0.4.0.tgz, 116639 bytes
+dsh plugin --profile desktop remove dsh-dev-runner           # 0.3.2 dropped
+dsh plugin --profile desktop add 'file:D:\...\dsh-dev-runner-0.4.0.tgz'
+```
+
+The bundle landed as `node_modules\dsh-dev-runner` with `version: 0.4.0`, its
+`lib/index.js` carrying `startedBeyondScope` and `lib/client.js` carrying
+`pillView`, and its peer `@deepseek-ai/schemastery` resolving from the profile.
+`pnpm peers check` still reports missing peers — every one of them belongs to
+*other* plugins wanting `@deepseek-ai/cordis`, which the host provides; nothing
+about `dsh-dev-runner`. The lockfile pins the tarball by path, so keep
+`dsh-dev-runner-0.4.0.tgz` next to the checkout (gitignored) until the profile
+points elsewhere. The host that was running when this landed still had 0.3.2
+loaded — the restart below is what makes 0.4.0 live:
+
+- [ ] after restarting, the four client seats still register and `/dev-runner/api/status` still answers
+- [ ] `POST /start-all {"ids":[...]}` narrows and reports `startedBeyondScope` (0.3.2 ignored `ids` entirely)
 
    2. GitHub
 

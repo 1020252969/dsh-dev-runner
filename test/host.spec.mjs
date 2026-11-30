@@ -902,6 +902,220 @@ await test('a project that is already running survives an unrelated table edit',
   assert.equal(host.spawned[0].terminated, 0, 'its process was never signalled');
 });
 
+await test('a scoped start-all widens to transitive dependencies and labels them', async () => {
+  // The asymmetry this ticket exists for: starting MUST cross the requested set,
+  // because the dependency check in `startAll` would otherwise report the frontend
+  // `blocked` and the button would be a decoration. Crossing is therefore allowed,
+  // but it has to be visible — a row the user never selected carries
+  // `scope: "dependency"`.
+  const { call, host } = await boot({
+    projects: [
+      project({ id: 'web', name: 'web', command: 'sleep web', dependsOn: ['api'] }),
+      project({ id: 'api', name: 'api', command: 'sleep api', dependsOn: ['db'] }),
+      project({ id: 'db', name: 'db', command: 'sleep db' }),
+    ],
+  });
+  const scoped = await call('POST', '/start-all', { ids: ['web'] });
+  assert.equal(scoped.status, 200);
+  assert.deepEqual(scoped.json.scope, ['web'], 'the request is echoed back');
+  assert.deepEqual(scoped.json.startedBeyondScope, ['db', 'api'], 'extras listed in the order they were started');
+  // Dependency before dependent, even though the table lists them backwards.
+  assert.deepEqual(host.spawned.map((record) => argvText(record)), ['sleep db', 'sleep api', 'sleep web']);
+  assert.deepEqual(scoped.json.results.map((entry) => [entry.id, entry.scope]), [
+    ['db', 'dependency'],
+    ['api', 'dependency'],
+    ['web', 'requested'],
+  ]);
+  assert.deepEqual(scoped.json.blocked, [], 'nothing was blocked, because the closure was started too');
+  for (const entry of scoped.json.results) {
+    assert.equal(entry.state, 'running', `${entry.id} came up`);
+  }
+
+  // Cycles: the store cuts them at load time, so a scoped request cannot build
+  // one through the routes. `replaceProjects` is the seam that can (a future
+  // caller that skips normalisation), and a recursive closure walk would take the
+  // whole host down with it there, so the widening is exercised on a hand-built
+  // cyclic table instead of being trusted to the caller.
+  const cyclicHost = createHost();
+  const cyclicStore = await fs.mkdtemp(path.join(os.tmpdir(), 'dev-runner-cycle-'));
+  const cyclic = new Runner(cyclicHost.ctx, { storeDir: cyclicStore, projects: [] });
+  await cyclic.ensureLoaded();
+  const row = (id, dependsOn) => ({
+    id, name: id, cwd: process.cwd(), command: `sleep ${id}`, args: '', env: {}, role: 'service',
+    dependsOn, readyPort: null, readyUrl: undefined, readyTimeoutMs: 1000, stopGraceMs: 100,
+    autoRestart: false, restartDelayMs: 0, before: [], source: 'test',
+  });
+  cyclic.replaceProjects([row('a', ['b']), row('b', ['a'])]);
+  const outcome = await Promise.race([
+    cyclic.startAll({ ids: ['a'] }),
+    sleep(4000).then(() => 'hung'),
+  ]);
+  assert.notEqual(outcome, 'hung', 'a cyclic dependsOn graph must terminate, not loop forever');
+  assert.deepEqual(outcome.results.map((entry) => [entry.id, entry.scope]), [
+    ['b', 'dependency'],
+    ['a', 'requested'],
+  ], 'both sides of the cycle were reached exactly once');
+  await fs.rm(cyclicStore, { recursive: true, force: true });
+});
+
+await test('an unknown id in a scoped request answers 400 and names every unknown id', async () => {
+  // Only reporting the first typo means a caller fixes one, retries, and hits the
+  // next. Nothing may be started by a request that is being refused.
+  const { call, host } = await boot({
+    projects: [
+      project({ id: 'api', command: 'sleep api' }),
+      project({ id: 'web', command: 'sleep web' }),
+    ],
+  });
+  const started = await call('POST', '/start-all', { ids: ['ghost', 'api', 'phantom'] });
+  assert.equal(started.status, 400);
+  assert.match(started.json.error, /ghost/u);
+  assert.match(started.json.error, /phantom/u, 'the second unknown id is listed too, not just the first');
+  assert.equal(started.json.error.includes('api'), false, 'the id that does exist is not complained about');
+  assert.equal(host.spawned.length, 0, 'a refused request starts nothing');
+
+  const stopped = await call('POST', '/stop-all', { ids: ['api', 'missing-one', 'missing-two'] });
+  assert.equal(stopped.status, 400);
+  assert.match(stopped.json.error, /missing-one/u);
+  assert.match(stopped.json.error, /missing-two/u);
+});
+
+await test('a bulk request without ids keeps the whole-table behaviour exactly', async () => {
+  // Regression guard for every script written against 0.3.2: no body, an empty
+  // body, and a body whose `ids` is not an array all mean "the whole table", and
+  // the answer must not have grown or renamed a field — no `scope` anywhere.
+  const shape = ['version', 'results', 'projects', 'failed', 'blocked', 'cancelled'];
+  const cases = [undefined, {}, { ids: 'api' }, { ids: null }, { nope: true }];
+  for (const [index, body] of cases.entries()) {
+    const { call, host } = await boot({
+      projects: [
+        project({ id: 'api', name: 'api', command: 'sleep api' }),
+        project({ id: 'web', name: 'web', command: 'sleep web', dependsOn: ['api'] }),
+      ],
+    });
+    const all = await call('POST', '/start-all', body);
+    assert.equal(all.status, 200, `case ${index}`);
+    assert.deepEqual(Object.keys(all.json).filter((key) => key !== 'ok'), shape,
+      `case ${index}: the start-all payload keeps its fields, no more and no less`);
+    assert.deepEqual(all.json.results.map((entry) => entry.id), ['api', 'web']);
+    assert.equal('scope' in all.json, false, 'case ' + index);
+    assert.equal(all.json.results.every((entry) => !('scope' in entry)), true,
+      `case ${index}: unscoped rows carry no scope label`);
+    assert.deepEqual(host.spawned.map((record) => argvText(record)), ['sleep api', 'sleep web'],
+      `case ${index}: both projects started, in dependency order`);
+    assert.deepEqual(all.json.failed, []);
+    assert.equal(all.json.cancelled, false);
+    const stopped = await call('POST', '/stop-all', body);
+    assert.deepEqual(Object.keys(stopped.json).filter((key) => key !== 'ok'), ['version', 'source', 'storeFile', 'problems', 'projects'],
+      `case ${index}: the unscoped stop-all answer is still a plain snapshot`);
+    assert.equal('dependentsAtRisk' in stopped.json, false, `case ${index}`);
+    assert.deepEqual(stopped.json.projects.map((entry) => entry.state), ['stopped', 'stopped']);
+  }
+});
+
+await test('a scoped stop-all leaves out-of-scope dependencies running and reports at-risk dependents', async () => {
+  // The other half of the asymmetry: `db` may be a registry serving several
+  // projects, so stopping `api` must not touch it — it only has to say who is now
+  // running against a dead dependency.
+  const { call, host } = await boot({
+    projects: [
+      project({ id: 'web', name: 'Frontend', command: 'sleep web', dependsOn: ['api'] }),
+      project({ id: 'api', name: 'Backend', command: 'sleep api', dependsOn: ['db'] }),
+      project({ id: 'db', name: 'Registry', command: 'sleep db' }),
+    ],
+  });
+  const all = await call('POST', '/start-all', { ids: ['api', 'web'] });
+  assert.deepEqual(all.json.results.map((entry) => entry.scope), ['dependency', 'requested', 'requested']);
+  const db = host.spawned.find((record) => argvText(record) === 'sleep db');
+  const before = host.spawned.length;
+
+  const stopped = await call('POST', '/stop-all', { ids: ['api'] });
+  assert.equal(stopped.status, 200);
+  assert.deepEqual(stopped.json.stopped, ['api']);
+  assert.deepEqual(stopped.json.scope, ['api']);
+  assert.deepEqual(stopped.json.dependentsAtRisk, [{ id: 'web', name: 'Frontend' }],
+    'the still-running dependent outside the set is named by id and display name');
+  assert.equal(db.terminated, 0, 'the registry nobody asked about was never signalled');
+  assert.equal(host.spawned.length, before, 'a scoped stop spawns nothing');
+  const status = await call('GET', '/status');
+  assert.deepEqual(status.json.projects.map((entry) => [entry.id, entry.state]), [
+    ['web', 'running'],
+    ['api', 'stopped'],
+    ['db', 'running'],
+  ], 'only the named project changed state');
+
+  // Two named projects stop dependent-first: reverse topological order, the same
+  // rule the whole-table stop has always used. Request order must not decide it.
+  const both = await call('POST', '/stop-all', { ids: ['db', 'web'] });
+  assert.deepEqual(both.json.stopped, ['web', 'db'], 'web goes down before the registry it leans on');
+  assert.deepEqual(both.json.dependentsAtRisk, [], 'api was already stopped, so nothing is left orphaned');
+  const after = await call('GET', '/status');
+  assert.deepEqual(after.json.projects.map((entry) => entry.state), ['stopped', 'stopped', 'stopped'],
+    'this time db was named, so it went down — and api, never named in either stop, stayed stopped');
+});
+
+await test('a scoped stop-all cancels an in-flight start-all only when the two overlap', async () => {
+  // Two people pressing two buttons: stopping workspace B must not abort the
+  // full-stack start of workspace A that is still walking its readiness waits.
+  const projects = [
+    project({ id: 'slow', name: 'slow', command: 'sleep slow', readyPort: 1, readyHost: '127.0.0.1', readyTimeoutMs: 1500 }),
+    project({ id: 'next', name: 'next', command: 'sleep next' }),
+    project({ id: 'other', name: 'other', command: 'sleep other' }),
+  ];
+
+  // No intersection: the run keeps going.
+  const disjoint = await boot({ projects });
+  const keptRunning = disjoint.call('POST', '/start-all', { ids: ['slow', 'next'] });
+  await waitFor(() => disjoint.host.spawned.length >= 1);
+  const unrelated = await disjoint.call('POST', '/stop-all', { ids: ['other'] });
+  assert.equal(unrelated.status, 200);
+  assert.equal(unrelated.json.cancelled, false, 'a stop of an untouched project reports no cancellation');
+  const kept = await keptRunning;
+  assert.equal(kept.json.cancelled, false, 'the run was not cut short');
+  assert.deepEqual(disjoint.host.spawned.map((record) => argvText(record)), ['sleep slow', 'sleep next'],
+    'the run finished the projects it was asked to start');
+
+  // Intersection: the run is interrupted, exactly as an unscoped stop-all always was.
+  const overlapping = await boot({ projects });
+  const interrupted = overlapping.call('POST', '/start-all', { ids: ['slow', 'next'] });
+  await waitFor(() => overlapping.host.spawned.length >= 1);
+  const cut = await overlapping.call('POST', '/stop-all', { ids: ['next'] });
+  assert.equal(cut.json.cancelled, true, 'the overlapping stop reports that it cancelled the run');
+  const answer = await interrupted;
+  assert.equal(answer.json.cancelled, true, 'and the run says it was cut short');
+  await sleep(200);
+  assert.deepEqual(overlapping.host.spawned.map((record) => argvText(record)), ['sleep slow'],
+    'no project after the cancelled one is launched');
+});
+
+await test('the status payload keeps every field old clients read', async () => {
+  // Additive change only: a new release that renames or drops one of these breaks
+  // the panel and any script built against 0.3.x in the same way, and neither is
+  // visible until somebody's dashboard goes blank.
+  const top = ['version', 'source', 'storeFile', 'problems', 'projects'];
+  const row = ['id', 'name', 'cwd', 'command', 'args', 'env', 'role', 'framework', 'source', 'dependsOn', 'readyPort',
+    'readyUrl', 'autoRestart', 'restartDelayMs', 'restarts', 'state', 'runningCommand', 'detail', 'startedAtMs',
+    'endedAtMs', 'exitCode', 'steps', 'lastSeq', 'firstRetainedSeq'];
+  const { call } = await boot({
+    projects: [project({ id: 'api', command: 'sleep api' }), project({ id: 'web', command: 'sleep web', dependsOn: ['api'] })],
+  });
+  const status = await call('GET', '/status');
+  assert.equal(status.status, 200);
+  assert.equal(status.json.ok, true);
+  assert.deepEqual(Object.keys(status.json), ['ok', ...top], 'no field was dropped from the status envelope');
+  assert.equal(status.json.version, 2);
+  assert.equal(status.json.source, 'config');
+  assert.ok(Array.isArray(status.json.problems));
+  assert.equal(status.json.projects.length, 2);
+  for (const entry of status.json.projects) {
+    assert.deepEqual(Object.keys(entry), row, `${entry.id} keeps its snapshot fields`);
+  }
+  const listed = await call('GET', '/projects');
+  assert.deepEqual(Object.keys(listed.json), ['ok', 'source', 'storeFile', 'problems', 'projects'],
+    'the table route envelope is unchanged too');
+  assert.deepEqual(listed.json.projects.map((entry) => entry.id), ['api', 'web']);
+});
+
 const failed = results.filter((entry) => !entry.ok);
 console.log(`\n${results.length - failed.length}/${results.length} host tests passed`);
 if (failed.length > 0) process.exitCode = 1;

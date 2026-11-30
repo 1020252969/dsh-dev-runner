@@ -51,13 +51,17 @@
 ### 侧栏面板
 
 - 项目列表：实时状态、已运行时长、重启次数；
+- **按工作区过滤**：切到哪个项目，列表就只显示那个工作区的服务——归属按「项目目录在谁的家目录下」判定；另有按会话跟随、手动钉住某工作区、只看其它工作区、以及**全部**四种档位，选择记在本地、刷新不丢；
+- 筛选条：角色分段、状态复选、关键词搜索，三者取交集；服务再多也只见要看的几个；
+- 「整栈启动 / 整栈停止」按钮作用于**当前视图**（`全部` 档保持旧整栈语义不变）：启动会连带拉起视图外被依赖的服务并在提示里如实说明；**停止绝不连带**——依赖你的服务留在原地，提示告诉你有几个在冒险；
+- 行为边界：切换工作区只换视图，**不动任何进程**；别的会话的服务照跑，面板只是不再显示它们。共享中间件（注册中心、数据库）谁都可能依赖，连带停掉是把「停止本工作区」做成了惊喜——所以只有启动方向允许连带，停止方向永远只停点名要停的；
 - 在面板里**增删改**项目：`cwd`、`command`、`args`、`env`、`role`、`framework`、就绪方式（`readyPort` / `readyHost` / `readyUrl`）、各类超时、启动前步骤（**含**输出校验与「失败也继续」）、依赖、自动重启；
 - 编辑器拒绝保存宿主会拒绝的表（缺 `cwd`/`command`、端口不在 1–65535、`readyUrl` 没有协议、依赖了不存在的项目），并逐条列出原因；
 - 每个项目的日志：**ANSI 彩色**（16 色、256 色、真彩）、筛选 + 匹配计数 + 上下跳转、跟随、清空、复制、**下载**成 `‹id›.log`。
 
 ### 顶栏控件
 
-会话顶栏上的一枚小药丸：状态点 + `运行中/总数` + 一个按钮（整栈启动 / 整栈停止）。状态点和计数本身就是按钮——点它通过宿主的侧栏服务直接打开面板，不用自己去找页签；面板也可以从侧栏自己的引导按钮打开。
+会话顶栏上的一枚小药丸：状态点 + `运行中/总数` + 一个按钮（整栈启动 / 整栈停止）。计数按**当前工作区**算，不是全表——同时开着十几个服务时，这个数字回答的是「这个项目现在活着几个」。面板的计数精确到筛选条件，药丸的计数精确到工作区，两个数字来自同一个视图函数，所以不会互相矛盾。悬停提示写明是哪个工作区，若还有服务在别的工作区跑着，会补一行「另有 N 个在其他工作区运行中」。按钮作用域与面板一致（`全部` 档就是整栈语义）。状态点和计数本身就是按钮——点它通过宿主的侧栏服务直接打开面板，不用自己去找页签；面板也可以从侧栏自己的引导按钮打开。页签标题带上工作区短名（`开发服务 · garden-api`），多个会话并排时一眼确认看的是哪个项目；解析不到时退回裸标题，绝不显示 `undefined`。
 
 > 注意：空会话里宿主不渲染会话头，这枚药丸也随之不可见；有会话后即出现。
 
@@ -151,7 +155,7 @@ dsh plugin --profile desktop add 'file:<absolute path to the checkout>'
 | POST | `/projects` | 新增或更新单个项目（`{ "project": {...} }`） |
 | DELETE | `/projects/:id` | 删除一个项目 |
 | POST | `/projects/:id/start` · `stop` · `restart` | 操作单个项目 |
-| POST | `/start-all` · `/stop-all` | 按依赖顺序操作整栈 |
+| POST | `/start-all` · `/stop-all` | 按依赖顺序操作整栈；可选 `{ "ids": [...] }` 收窄到这些服务。**启动**会自动补齐视图外的依赖（响应里的 `startedBeyondScope` 如实列出补了谁）；**停止**永不连带（只停点名的，`dependentsAtRisk` 告诉你还有几个依赖它们的服务在跑）。不带 `ids` 就是整表，老调用方行为不变 |
 | POST | `/discover` | 扫描（`{ "root": "...", "maxDepth": 2 }`）并返回候选 |
 | POST | `/discover/cancel` | 中断进行中的扫描；返回里的 `cancelled` 说明是否真有扫描在跑 |
 | POST | `/discover/apply` | 写入被接受的候选（`{ "candidates": [...], "replace": false }`） |
@@ -176,7 +180,7 @@ dsh plugin --profile desktop add 'file:<absolute path to the checkout>'
 | 启动 uni-app 前端 | `ready in 3551 ms (::1:5173)`——就绪由端口探测判定，不是「进程还活着」 |
 | 它的日志 | 20 条，ANSI 原样保留（`vite v5.2.8` 横幅、`ready in 2807ms`），`lossy: false` |
 | 停止它 | `state: stopped`，端口已释放，没有残留 `node` 进程 |
-| 整套接口 | 对运行中的插件做了 22 项检查：每条路由、非回环/跨源拒绝、store 往返、`发现 → 应用 → 还原` |
+| 整套接口 | 对运行中的插件做了 50 项检查：每条路由、非回环/跨源拒绝、store 往返、`发现 → 应用 → 还原` |
 
 重启宿主后又做了一次，专挑**失败路径**（这些是最容易「看起来正常但骗人」的地方）：
 
@@ -196,16 +200,16 @@ npm install
 npm test
 ```
 
-六个测试套件——**147 项检查**——都不需要宿主即可运行。`npm test` 通过 `test/run-all.mjs` 统一跑完，每个套件打印一行结论：
+六个测试套件——**182 项检查**——都不需要宿主即可运行。`npm test` 通过 `test/run-all.mjs` 统一跑完，每个套件打印一行结论：
 
 | 套件 | 数量 | 覆盖内容 |
 | --- | --- | --- |
 | `test/discover.spec.mjs` | 38 | 各检测器、端口依据、profile 排序、依赖接线、容器识别、走查边界；`--scan <目录>` 直接扫描真实目录并打印结果 |
 | `test/store.spec.mjs` | 16 | 归一化、取值范围、环依赖、文件损坏恢复、原子写 |
 | `test/config.spec.mjs` | 6 | 宿主校验用的 schemastery schema |
-| `test/host.spec.mjs` | 44 | 用桩宿主跑整个 Runner：就绪、依赖、启动前步骤、自动重启熔断、全部路由、准入闸门、死进程与借来的端口都不算就绪 |
-| `test/client.spec.mjs` | 21 | bundle 注册、中英词条一致、ANSI 解析、编辑器校验、发现规划 |
-| `test/render.spec.mjs` | 22 | 用桩 React 真渲染每个座并断言：面板、编辑器全部字段、扫描结果、日志筛选、顶栏药丸 |
+| `test/host.spec.mjs` | 50 | 用桩宿主跑整个 Runner：就绪、依赖、启动前步骤、自动重启熔断、全部路由、准入闸门、死进程与借来的端口都不算就绪；`/start-all` 的作用域补全、`/stop-all` 的永不连带与 `dependentsAtRisk` |
+| `test/client.spec.mjs` | 33 | bundle 注册、中英词条一致、ANSI 解析、编辑器校验、发现规划、工作区归属与四档视图、筛选求交、整栈按钮的作用域与药丸计数 |
+| `test/render.spec.mjs` | 39 | 用桩 React 真渲染每个座并断言：面板、编辑器全部字段、扫描结果、日志筛选、顶栏药丸、切工作区跟读、筛选条、跨工作区角标、药丸的工作区计数与页签短名 |
 
 客户端半边是手写 `window.__ModuleLoader__` 形式、没有构建步骤，所以在源码目录上直接 `dsh plugin add 'file:…'` 就能用。
 
@@ -287,6 +291,22 @@ its halves instead of being left pointing at an id that no longer exists.
 ### Sidebar panel
 
 - the project list with live state, elapsed time and restart count;
+- **filtered by workspace**: switch project and the list follows it — a service
+  belongs to the workspace whose folder contains its folder. Four modes: follow
+  the session, pin a workspace by hand, show only the other workspaces, or show
+  **everything**; the choice is remembered across reloads;
+- a filter bar: role sections, state checkboxes and a keyword search, combined
+  with each other — a dozen services no longer means a dozen rows on screen;
+- the "start all / stop all" buttons act on **the current view** (under
+  *everything* the old whole-stack meaning is kept unchanged): starting pulls in a
+  dependency that lives outside the view and says so in the notice; stopping
+  never does — a service that depends on what you named stays running, and the
+  notice tells you how many are at risk;
+- the behaviour boundary worth knowing: **switching workspaces changes the view
+  only, never a process**. Another session's services keep running; the panel
+  simply stops listing them. Shared middleware (a registry, a database) can be a
+  dependency of anything, so only the start direction widens — making "stop this
+  workspace" also kill a registry other projects use would be a surprise;
 - **add, edit and delete** projects in the panel: `cwd`, `command`, `args`,
   `env`, `role`, `framework`, readiness (`readyPort` / `readyHost` / `readyUrl`),
   timeouts, pre-launch steps (**including** the required-output check and "keep
@@ -301,10 +321,20 @@ its halves instead of being left pointing at an id that no longer exists.
 ### Top-bar control
 
 A compact pill in the session header: a state dot, `running/total`, and a
-button that starts the whole stack or stops it. The dot and the count are
+button that starts the stack or stops it. The count is scoped to **the current
+workspace**, not the whole table — with a dozen services open at once, that
+number answers "how many of *this* project are alive". The panel's count is
+accurate to the filters, the pill's to the workspace, and both come from one
+shared view function so they cannot contradict each other. The tooltip names the
+workspace, and adds a line about services running elsewhere when there are any.
+The button's scope matches the panel's (under *everything* it is the whole stack).
+The dot and the count are
 themselves a button — clicking them opens the panel through the host's sidebar
 service, so you do not have to go hunting for the tab. The panel also opens from
-the sidebar's own guide button.
+the sidebar's own guide button. The tab title carries the workspace's short name
+(`Dev services · garden-api`) so parallel sessions are distinguishable at a
+glance; when nothing resolves it falls back to the plain title, never an
+`undefined`.
 
 > Note: the host hides the session header — and with it this pill — in a blank
 > session. It appears as soon as a session exists.
@@ -415,7 +445,7 @@ drive it through your browser).
 | POST | `/projects` | add or update one project (`{ "project": {...} }`) |
 | DELETE | `/projects/:id` | remove one project |
 | POST | `/projects/:id/start` · `stop` · `restart` | one project |
-| POST | `/start-all` · `/stop-all` | the whole stack, in dependency order |
+| POST | `/start-all` · `/stop-all` | the whole stack, in dependency order; an optional `{ "ids": [...] }` narrows it to those services. **Start** widens to dependencies outside the view and reports them in `startedBeyondScope`; **stop** never widens — it stops exactly what you named and reports `dependentsAtRisk`. Without `ids` the whole table is used, so old callers keep working |
 | POST | `/discover` | scan (`{ "root": "...", "maxDepth": 2 }`) and return candidates |
 | POST | `/discover/cancel` | stop the scan in flight; `cancelled` says whether one was running |
 | POST | `/discover/apply` | write accepted candidates (`{ "candidates": [...], "replace": false }`) |
@@ -468,7 +498,7 @@ npm install
 npm test
 ```
 
-Six suites — **147 checks** — all runnable without the host. `npm test` runs them
+Six suites — **182 checks** — all runnable without the host. `npm test` runs them
 through `test/run-all.mjs` and prints one verdict per suite:
 
 | Suite | Checks | Covers |
@@ -476,9 +506,9 @@ through `test/run-all.mjs` and prints one verdict per suite:
 | `test/discover.spec.mjs` | 38 | every detector, port evidence, profile ranking, dependency wiring, containers, the walk's bounds; `--scan <dir>` scans a real directory and prints what it found |
 | `test/store.spec.mjs` | 16 | normalisation, limits, cycles, corrupt-file recovery, atomic writes |
 | `test/config.spec.mjs` | 6 | the schemastery schema the host validates against |
-| `test/host.spec.mjs` | 44 | the whole Runner against a stub host: readiness, dependencies, pre-launch steps, auto-restart guard, every route, the admission fences, a dead or borrowed process never reported ready |
-| `test/client.spec.mjs` | 21 | bundle registration, locale parity, ANSI parsing, editor validation, the discovery plan |
-| `test/render.spec.mjs` | 22 | every seat rendered through a stub React and asserted on: the panel, the editor's fields, the scan results, the log filter, the header pill |
+| `test/host.spec.mjs` | 50 | the whole Runner against a stub host: readiness, dependencies, pre-launch steps, auto-restart guard, every route, the admission fences, a dead or borrowed process never reported ready; `/start-all` scope widening, `/stop-all` never widening, `dependentsAtRisk` |
+| `test/client.spec.mjs` | 33 | bundle registration, locale parity, ANSI parsing, editor validation, the discovery plan, workspace ownership and the four scope modes, filter intersection, the bulk buttons' scope and the pill's counts |
+| `test/render.spec.mjs` | 39 | every seat rendered through a stub React and asserted on: the panel, the editor's fields, the scan results, the log filter, the header pill, following a workspace switch, the filter bar, the cross-workspace badge, the pill's workspace counts and the tab's short name |
 
 The client half is hand-written against `window.__ModuleLoader__` with no build
 step, so `dsh plugin add 'file:…'` works on a checkout.
