@@ -203,7 +203,7 @@ test('both locale dictionaries define the same keys', () => {
 const {
   ansiSpans, stripAnsi, projectToDraft, draftToProject, draftProblems, discoveryPlan, optionKey,
   normalizePath, projectWorkspace, resolveWorkspace, applyFilters,
-  applyRefine, sortByDependency, groupByRole, scopedAction,
+  applyRefine, sortByDependency, groupByRole, scopedAction, workspaceShortName, pillView,
   readScopePreference, writeScopePreference, SCOPE_STORAGE_KEY,
 } = plugin.testing;
 const t = (key, params) => {
@@ -665,6 +665,63 @@ test('the bulk buttons act on the view, and say so, except under 全部', () => 
   // An empty view is a reason, not a request: no-op POSTs confuse more than they help.
   const empty = scopedAction(view('workspace', []), t, true);
   assert.equal(empty.empty, true, 'the button knows it has nothing to act on');
+});
+
+test('a workspace’s short name is the last path element, with junk trimmed', () => {
+  assert.equal(workspaceShortName('D:\\garden\\garden-api', ''), 'garden-api', 'basename of a Windows path');
+  assert.equal(workspaceShortName('D:\\garden\\', ''), 'garden', 'a trailing separator is not a name');
+  assert.equal(workspaceShortName('/srv/api/', ''), 'api', 'posix works too');
+  assert.equal(workspaceShortName('', 'D:\\x\\y'), 'y', 'no title falls back to the path');
+  assert.equal(workspaceShortName('花园服务', 'D:\\x\\y'), '花园服务', 'a real title wins over the path');
+  assert.equal(workspaceShortName('', ''), '', 'nothing resolves to nothing, never a stray separator');
+  assert.equal(workspaceShortName(undefined, undefined), '', 'missing input stays empty');
+});
+
+test('the pill counts the workspace, not the chips, and names what it hides', () => {
+  const running = { id: 'a', state: 'running' };
+  const starting = { id: 'b', state: 'starting' };
+  const stopped = { id: 'c', state: 'stopped' };
+  const failed = { id: 'd', state: 'failed' };
+  // A useScopeView-shaped object: workspace-level visible rows, the hidden live
+  // count from applyFilters, and the resolved workspace for the tooltip name.
+  const base = {
+    visible: [running, starting, stopped, failed],
+    effective: { mode: 'workspace', path: 'D:\\garden' },
+    resolved: { found: true, title: 'D:\\projects\\garden', path: 'D:\\garden' },
+    hiddenLive: 2,
+  };
+  const pill = pillView(base, t);
+  assert.deepEqual([pill.running, pill.total], [2, 4], 'a failed service is visible but not running');
+  assert.equal(pill.summary, 'header.summary(running=2,total=4)');
+  assert.equal(pill.elsewhere, 2, 'the hidden live services are reported');
+  assert.equal(pill.elsewhereNote, 'header.elsewhere(count=2)');
+  assert.equal(pill.scoped, true, 'the tooltip says which workspace this is');
+  assert.equal(pill.name, 'garden', 'short name from the deepest path element');
+
+  // 全部 covers everything, so there is nothing outside the pill to warn about —
+  // the elsewhere line would be a contradiction, not a caveat.
+  const all = pillView({ ...base, effective: { mode: 'all' }, resolved: { found: false } }, t);
+  assert.equal(all.elsewhere, 0, 'the whole table leaves nothing elsewhere');
+  assert.equal(all.scoped, false, 'and the tooltip stays unscoped');
+
+  // 其它 is the outside on purpose; warning about the outside would be absurd.
+  const other = pillView({ ...base, effective: { mode: 'other' }, resolved: { found: false } }, t);
+  assert.equal(other.elsewhere, 0, 'the other-workspaces view hides nothing that matters');
+});
+
+test('the scope view counts services running outside it, for the pill', () => {
+  const projects = [
+    { id: 'api', cwd: 'D:\\garden\\api', state: 'running' },
+    { id: 'web', cwd: 'D:\\garden\\web', state: 'stopped' },
+    { id: 'other', cwd: 'D:\\workspace\\other', state: 'running' },
+    { id: 'stray', cwd: 'C:\\scratch', state: 'starting' },
+    { id: 'dead', cwd: 'C:\\scratch2', state: 'failed' },
+  ];
+  const view = applyFilters(projects, { mode: 'workspace', path: 'D:\\garden' }, []);
+  assert.equal(view.hidden, 3, 'three rows leave the view');
+  assert.equal(view.hiddenLive, 2, 'two of them are live — the pill has to say so');
+  // The whole-table view hides nothing, live included.
+  assert.equal(applyFilters(projects, { mode: 'all' }, []).hiddenLive, 0);
 });
 
 if (failures > 0) {

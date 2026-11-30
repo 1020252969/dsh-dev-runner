@@ -980,6 +980,89 @@ await check('the header pill renders nothing when no project is configured', asy
   assert.equal(tree, null, 'an empty table leaves the session header alone');
 });
 
+await check('the pill counts the current workspace and admits what runs elsewhere', async () => {
+  const calls = installFetch({
+    '/status': {
+      ok: true, version: 2, source: 'store', storeFile: TABLE.storeFile, problems: [],
+      projects: [
+        ...SNAPSHOT,
+        // A live service in a workspace this session is not looking at.
+        { ...BACKEND, id: 'ledger', name: '账本', cwd: 'D:\\other\\ledger\\api', state: 'running', steps: [], detail: '' },
+      ],
+    },
+  });
+  const scope = makeScopeReader({
+    workspaces: [
+      { path: 'D:\\garden', title: 'garden' },
+      { path: 'D:\\other', title: 'other' },
+    ],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const tree = await settle(components.header, seatProps({ openPanel: () => true, scope }), 12);
+  const text = textOf(tree);
+  // Global would be running=2,total=3. The pill is not a global counter any more.
+  assert.ok(text.includes('header.summary(running=1,total=2)'), `the pill counts this workspace: ${text}`);
+  assert.equal(text.includes('total=3'), false, 'the foreign service is not in the count');
+  // But it is in the tooltip: silence about it is how "everything is asleep" lies.
+  const tooltip = String(tree.props.title);
+  assert.ok(tooltip.includes('header.elsewhere(count=1)'), `the tooltip names the hidden live service: ${tooltip}`);
+  assert.ok(tooltip.includes('garden'), 'and says which workspace the numbers describe');
+
+  // The pill's action is scoped the same way the panel's is — no whole-table POST
+  // from a control that reads one workspace.
+  const action = buttons(tree)[1];
+  assert.equal(textOf(action), 'action.stopWorkspace', 'the button names the scope it acts on');
+  action.props.onClick();
+  await drain();
+  await drain();
+  const stop = calls.find((entry) => entry.url.endsWith('/stop-all'));
+  assert.deepEqual(JSON.parse(stop.body).ids, ['backend', 'frontend'], 'it stops this workspace only');
+
+  // Switching the workspace moves every number without a page reload — the pill
+  // subscribes to the same stores the panel does.
+  scope.push({ session: { id: 'session-1', cwd: 'D:\\other\\ledger\\api' } });
+  const moved = await settle(components.header, seatProps({ openPanel: () => true, scope }), 12);
+  assert.ok(textOf(moved).includes('header.summary(running=1,total=1)'), `the pill followed the switch: ${textOf(moved)}`);
+});
+
+await check('pill counts ignore the panel’s chips — by design', async () => {
+  installFetch();
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden', title: 'garden' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  // Refine the shared preference to only frontends. The panel would list one row;
+  // the pill still reports the whole workspace: a backend running behind a hidden
+  // chip is running. The divergence is the contract, so it gets its own check.
+  globalThis.localStorage = {
+    store: {},
+    getItem(key) { return this.store[key] ?? null; },
+    setItem(key, value) { this.store[key] = String(value); },
+  };
+  globalThis.localStorage.setItem('dsh-dev-runner.scope', JSON.stringify({ mode: 'auto', path: '', roles: ['frontend'], states: [], query: '' }));
+  try {
+    const tree = await settle(components.header, seatProps({ openPanel: () => true, scope }), 12);
+    assert.ok(textOf(tree).includes('header.summary(running=1,total=2)'), `chips do not shrink the pill: ${textOf(tree)}`);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
+
+await check('the tab chip names the workspace and falls back clean', async () => {
+  const tab = { title: undefined, actions: {} };
+  const scope = makeScopeReader({
+    workspaces: [{ path: 'D:\\garden\\garden-api', title: 'D:\\garden\\garden-api' }],
+    session: { id: 'session-1', cwd: 'D:\\garden\\garden-api' },
+  });
+  const chip = await settle(components.title, { ...seatProps(), scope, useTabInfo: () => ({ tab }) });
+  assert.ok(textOf(chip).includes('title · garden-api'), `the chip names the workspace: ${textOf(chip)}`);
+
+  // Nothing resolved: the plain title, no separator, no `undefined`.
+  const lost = makeScopeReader({ workspaces: [], session: undefined });
+  const bare = await settle(components.title, { ...seatProps(), scope: lost, useTabInfo: () => ({ tab }) });
+  assert.equal(textOf(bare), '▶title', 'an unresolved workspace leaves the plain title alone');
+});
+
 await check('a scan result renders one checkbox per command, with its evidence', async () => {
   // Drive the panel's own scan button against a stubbed /discover answer, then
   // assert on what the user would see: both commands of the uni-app project
