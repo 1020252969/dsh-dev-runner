@@ -203,6 +203,7 @@ test('both locale dictionaries define the same keys', () => {
 const {
   ansiSpans, stripAnsi, projectToDraft, draftToProject, draftProblems, discoveryPlan, optionKey,
   normalizePath, projectWorkspace, resolveWorkspace, applyFilters,
+  applyRefine, sortByDependency, groupByRole,
   readScopePreference, writeScopePreference, SCOPE_STORAGE_KEY,
 } = plugin.testing;
 const t = (key, params) => {
@@ -530,17 +531,21 @@ test('the scope choice survives a reload and a hostile storage', () => {
     getItem: (key) => (storage.has(key) ? storage.get(key) : null),
     setItem: (key, value) => storage.set(key, String(value)),
   };
-  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '' }, 'a fresh profile follows the session');
-  writeScopePreference({ mode: 'workspace', path: 'D:\\garden' });
-  assert.deepEqual(readScopePreference(), { mode: 'workspace', path: 'D:\\garden' });
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '', roles: [], states: [], query: '' },
+    'a fresh profile follows the session and filters nothing');
+  writeScopePreference({ mode: 'workspace', path: 'D:\\garden', roles: ['backend'], states: [], query: 'dev' });
+  assert.deepEqual(readScopePreference(), { mode: 'workspace', path: 'D:\\garden', roles: ['backend'], states: [], query: 'dev' });
   writeScopePreference({ mode: 'all' });
-  assert.deepEqual(readScopePreference(), { mode: 'all', path: '' });
+  assert.deepEqual(readScopePreference(), { mode: 'all', path: '', roles: [], states: [], query: '' });
 
   // A hand-edited or half-written row must not blank the panel.
   storage.set(SCOPE_STORAGE_KEY, 'not json');
-  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '' });
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '', roles: [], states: [], query: '' });
   storage.set(SCOPE_STORAGE_KEY, JSON.stringify({ mode: 'delete-everything' }));
   assert.equal(readScopePreference().mode, 'auto', 'an unknown mode is not obeyed');
+  storage.set(SCOPE_STORAGE_KEY, JSON.stringify({ mode: 'auto', roles: ['backend', 'ghost', 7], states: 'nope' }));
+  assert.deepEqual(readScopePreference().roles, ['backend'], 'unknown chips are dropped, not trusted');
+  assert.deepEqual(readScopePreference().states, [], 'a non-list becomes no selection');
 
   // Private mode: `localStorage` exists but throws on every access.
   globalThis.localStorage = {
@@ -548,10 +553,88 @@ test('the scope choice survives a reload and a hostile storage', () => {
     getItem() { throw new Error('SecurityError'); },
     setItem() { throw new Error('SecurityError'); },
   };
-  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '' });
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '', roles: [], states: [], query: '' });
   assert.doesNotThrow(() => writeScopePreference({ mode: 'all' }));
   delete globalThis.localStorage;
-  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '' }, 'no storage at all still answers');
+  assert.deepEqual(readScopePreference(), { mode: 'auto', path: '', roles: [], states: [], query: '' }, 'no storage at all still answers');
+});
+
+test('the role, state and query groups narrow a workspace view union-in-group, intersect-across', () => {
+  const rows = [
+    { id: 'api', name: '后端', role: 'backend', state: 'running', cwd: 'D:\\garden\\api', command: 'mvn spring-boot:run', dependsOn: [] },
+    { id: 'web', name: '前端', role: 'frontend', state: 'running', cwd: 'D:\\garden\\web', command: 'npm run dev', dependsOn: ['api'] },
+    { id: 'admin', name: '管理台', role: 'frontend', state: 'stopped', cwd: 'D:\\garden\\admin', command: 'npm run dev', dependsOn: ['api'] },
+    { id: 'eureka', name: '注册中心', role: 'infra', state: 'failed', cwd: 'D:\\garden\\eureka', command: 'java -jar eureka.jar', dependsOn: [] },
+    { id: 'migrate', name: '迁移', role: 'service', state: 'done', cwd: 'D:\\garden\\db', command: 'flyway migrate', dependsOn: [] },
+  ];
+  const empty = { roles: [], states: [], query: '' };
+  assert.deepEqual(applyRefine(rows, empty).visible.map((row) => row.id),
+    ['api', 'web', 'admin', 'eureka', 'migrate'], 'nothing selected keeps everything');
+
+  // Union inside a group: two roles means both.
+  assert.deepEqual(applyRefine(rows, { ...empty, roles: ['backend', 'infra'] }).visible.map((row) => row.id),
+    ['api', 'eureka']);
+  // Intersection across groups: role AND state.
+  assert.deepEqual(applyRefine(rows, { ...empty, roles: ['frontend'], states: ['stopped'] }).visible.map((row) => row.id),
+    ['admin']);
+  // `done` is its own bucket: a finished one-shot must not hide inside "stopped".
+  assert.deepEqual(applyRefine(rows, { ...empty, states: ['done'] }).visible.map((row) => row.id),
+    ['migrate']);
+  // An unknown state reads as stopped, the same way the list already labels it.
+  assert.equal(applyRefine([{ id: 'x', state: 'weird' }], { ...empty, states: ['stopped'] }).visible.length, 1);
+
+  // Query folds case and covers the four readable fields.
+  for (const needle of ['FLYWAY', 'D:\\garden\\web', 'eureka', 'admin']) {
+    assert.equal(applyRefine(rows, { ...empty, query: needle }).visible.length >= 1, true, `${needle} matches`);
+  }
+  assert.equal(applyRefine(rows, { ...empty, query: 'nope' }).visible.length, 0);
+  // ANSI must not split the word it decorates.
+  const coloured = [{ id: 'api', name: 'a', role: 'backend', state: 'running', cwd: 'C:\\a', command: 'mvn \u001b[31mspring\u001b[0m-boot:run' }];
+  assert.equal(applyRefine(coloured, { ...empty, query: 'spring-boot' }).visible.length, 1);
+
+  // Every chip counts with the *other* conditions applied, so selecting a role
+  // renumbers the state chips instead of leaving the whole-table totals behind.
+  const counts = applyRefine(rows, { ...empty, roles: ['frontend'] }).counts;
+  assert.equal(counts.states.running, 1, 'only one frontend is running');
+  assert.equal(counts.states.stopped, 1);
+  assert.equal(counts.states.failed, 0, 'the infra failure is out of the selected role');
+  assert.equal(applyRefine(rows, { ...empty, states: ['running'] }).counts.roles.backend, 1);
+  assert.equal(applyRefine(rows, { ...empty, states: ['running'] }).counts.roles.infra, 0);
+  // A chip nobody selected still reports what a click would find.
+  assert.equal(applyRefine(rows, { ...empty, query: 'dev' }).counts.roles.frontend, 2);
+});
+
+test('a filtered list comes back in dependency order', () => {
+  const rows = [
+    { id: 'web', role: 'frontend', dependsOn: ['api'] },
+    { id: 'gateway', role: 'service', dependsOn: ['web', 'api'] },
+    { id: 'api', role: 'backend', dependsOn: [] },
+  ];
+  assert.deepEqual(sortByDependency(rows).map((row) => row.id), ['api', 'web', 'gateway']);
+  // A dependency the view filtered away is not an error and not a dropped row.
+  assert.deepEqual(sortByDependency([{ id: 'web', dependsOn: ['gone'] }]).map((row) => row.id), ['web']);
+  assert.deepEqual(sortByDependency([]), [], 'an empty group stays empty');
+});
+
+test('a filtered list comes back grouped by role, headers only when there is more than one', () => {
+  const rows = [
+    { id: 'web', role: 'frontend', state: 'stopped', dependsOn: ['api'] },
+    { id: 'api', role: 'backend', state: 'running', dependsOn: [] },
+    { id: 'admin', role: 'frontend', state: 'running', dependsOn: ['api', 'web'] },
+    { id: 'eureka', role: 'infra', state: 'failed', dependsOn: [] },
+  ];
+  const groups = groupByRole(rows);
+  assert.equal(groups.length, 3, 'backend, frontend, infra');
+  assert.deepEqual(groups.map((group) => group.role), ['backend', 'frontend', 'infra'], 'chip order, not first-seen');
+  assert.deepEqual(groups[1].projects.map((row) => row.id), ['web', 'admin'], 'a frontend that depends on another comes after it');
+  assert.deepEqual([groups[1].running, groups[1].total], [1, 2], 'the header count is live/total');
+  assert.deepEqual([groups[0].running, groups[0].total], [1, 1]);
+  assert.deepEqual([groups[2].running, groups[2].total], [0, 1]);
+
+  const single = groupByRole([{ id: 'api', role: 'backend', state: 'running' }, { id: 'worker', role: 'backend', state: 'stopped' }]);
+  assert.equal(single.length, 1, 'one group only');
+  assert.equal(single[0].header, false, 'and the caller is told not to draw a header for it');
+  assert.deepEqual(groupByRole([]), [], 'nothing visible means nothing grouped');
 });
 
 if (failures > 0) {

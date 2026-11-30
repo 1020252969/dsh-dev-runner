@@ -446,6 +446,21 @@ function makeScopeReader(initial = {}) {
   };
 }
 
+/**
+ * The names of the rows actually listed, ignoring the detail pane.
+ *
+ * The detail pane keeps rendering the selected project even when the filters hid
+ * it, so a whole-tree text search would find "后端" in there and turn a correct
+ * panel into a failing check. A row is a button whose text starts with the name.
+ */
+function listedRows(node) {
+  const names = ['后端', '前端', '管理台', '注册中心', '小程序', '另一个项目'];
+  return buttons(node)
+    .map(textOf)
+    .filter((text) => names.some((name) => text.startsWith(name)))
+    .map((text) => names.find((name) => text.startsWith(name)));
+}
+
 // ------------------------------------------------------------------ checks ---
 
 await check('the panel scopes the list to the current workspace and follows a switch', async () => {
@@ -595,6 +610,124 @@ await check('changing the scope never touches a running service', async () => {
   // the workspace the user just left; nothing here may write.
   const writes = calls.filter((call) => call.method !== 'GET');
   assert.deepEqual(writes.map((call) => call.url), [], `scope changes are read-only, saw ${writes.length} writes`);
+});
+
+await check('the filter chips narrow the list and recount each other', async () => {
+  installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [
+        ...SNAPSHOT,
+        { ...FRONTEND, id: 'admin', name: '管理台', cwd: 'D:\\garden\\admin', role: 'frontend', state: 'stopped', dependsOn: ['backend'] },
+        { ...BACKEND, id: 'eureka', name: '注册中心', cwd: 'D:\\garden\\eureka', role: 'infra', state: 'failed', dependsOn: [] },
+      ],
+    },
+  });
+  const props = seatProps();
+  const tree = await settle(components.body, props, 14);
+  const text = textOf(tree);
+  // Fixture: api running / web failed / admin stopped / eureka failed.
+  // Chip order follows the design: roles, then states, each with a count.
+  assert.ok(text.includes('role.backend 1') && text.includes('role.frontend 2'),
+    `role chip counts the whole view: ${text.slice(0, 400)}`);
+  assert.ok(text.includes('state.running 1') && text.includes('state.stopped 1') && text.includes('state.failed 2'),
+    'state chips too');
+
+  // Click 前端: only frontends remain, and the state chips recount *within* them.
+  const frontendChip = buttons(tree).find((node) => textOf(node) === 'role.frontend 2');
+  frontendChip.props.onClick();
+  await drain();
+  const narrowed = await settle(components.body, props, 14);
+  const rows = listedRows(narrowed);
+  assert.deepEqual([...rows].sort(), ['前端', '管理台'], 'both frontends stay and nothing else');
+  const narrowedText = textOf(narrowed);
+  assert.ok(narrowedText.includes('state.failed 1') && narrowedText.includes('state.stopped 1'), 'state chips followed the role');
+  assert.ok(narrowedText.includes('state.running 0'), 'the running count is now zero');
+
+  // A chip nobody selected whose count fell to 0 stays visible, dimmed: "there are
+  // none here" is information, and a vanishing chip reads as a broken filter.
+  const runningChip = buttons(narrowed).find((node) => textOf(node) === 'state.running 0');
+  assert.ok(runningChip !== undefined, 'the zero chip is still there');
+  assert.equal(runningChip.props.style?.opacity, 0.45, 'and it is dimmed');
+
+  // Add 已停止: intersection across groups keeps exactly the stopped frontend.
+  const stoppedChip = buttons(narrowed).find((node) => textOf(node) === 'state.stopped 1');
+  stoppedChip.props.onClick();
+  await drain();
+  const both = await settle(components.body, props, 14);
+  assert.deepEqual(listedRows(both), ['管理台'], 'the stopped frontend alone');
+
+  // Reset clears role/state/query but keeps the workspace scope — different layer.
+  const reset = buttons(both).find((node) => textOf(node) === 'filter.reset');
+  reset.props.onClick();
+  await drain();
+  const after = await settle(components.body, props, 14);
+  assert.deepEqual([...listedRows(after)].sort(), ['前端', '后端', '注册中心', '管理台'], 'the chips released the list');
+});
+
+await check('the filtered list groups by role and skips a lone header', async () => {
+  installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [...SNAPSHOT],
+    },
+  });
+  const props = seatProps();
+  const tree = await settle(components.body, props, 14);
+  // backend(running) + frontend(failed): two groups, so both headers render.
+  const text = textOf(tree);
+  assert.ok(text.includes('role.backend 1/1') && text.includes('role.frontend 0/1'),
+    `headers name the role with running/total: ${text.slice(0, 400)}`);
+
+  // Narrow to one role and the headers become noise: the chip says what you picked.
+  const backendChip = buttons(tree).find((node) => textOf(node)?.startsWith('role.backend'));
+  backendChip.props.onClick();
+  await drain();
+  const single = await settle(components.body, props, 14);
+  const singleText = textOf(single);
+  assert.equal(/role\.(backend|frontend|service|infra) [0-9]+\/[0-9]+/.test(singleText), false,
+    'no section headers for a single group');
+  assert.ok(singleText.includes('后端'), 'the row itself is still there');
+});
+
+await check('searching matches name, id, command and cwd, escapes stripped', async () => {
+  installFetch({
+    '/status': {
+      ok: true,
+      version: 2,
+      source: 'store',
+      storeFile: TABLE.storeFile,
+      problems: [],
+      projects: [
+        ...SNAPSHOT,
+        { ...BACKEND, id: 'uni', name: '小程序', cwd: 'D:\\garden\\mp', role: 'frontend', state: 'stopped', command: 'npm run \u001b[31mdev:mp\u001b[0m', dependsOn: [] },
+      ],
+    },
+  });
+  const props = seatProps();
+  const tree = await settle(components.body, props, 14);
+  const box = findAll(tree, (node) => node.type === 'input' && node.props.placeholder === 'filter.query');
+  assert.equal(box.length, 1, 'the search box rendered');
+
+  // The escape sequences inside the stored command must not break the match.
+  box[0].props.onChange({ target: { value: 'DEV:MP' } });
+  await drain();
+  const hit = await settle(components.body, props, 14);
+  assert.deepEqual(listedRows(hit), ['小程序'], 'command matches, case-folded and ANSI-stripped');
+
+  // A folder that exists in no chip label still matches through cwd.
+  box[0].props.onChange({ target: { value: 'garden/mp' } });
+  await drain();
+  const byCwd = await settle(components.body, props, 14);
+  assert.deepEqual(listedRows(byCwd), ['小程序'], 'cwd matches too');
 });
 
 await check('the detail pane offers start/stop, restart, edit and delete', async () => {
